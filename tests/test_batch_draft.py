@@ -489,10 +489,14 @@ class TestFinalPhaseSemantics(unittest.TestCase):
     ) + DRAFT
 
     def _run_final(self, review_behavior: str, *,
-                   bad_grounding_once: bool = False, grounding_override=None, legacy_unknown_sources=False, legacy_unknown_only=False) -> dict:
+                   bad_grounding_once: bool = False, grounding_override=None,
+                   legacy_unknown_sources=False, legacy_unknown_only=False,
+                   observations: str | None = None) -> dict:
         from app.medical_review import MedicalDigest, MedicalFact
 
         cfg = _make_cfg(Path(tempfile.mkdtemp()))
+        if observations is not None:
+            cfg.observations = observations
         batch_state = batch_draft.digest_to_state(MedicalDigest(
             facts=[MedicalFact(date="2023-01-01", type="symptom",
                                description="Nightmares most nights", source="p. 1")],
@@ -593,6 +597,31 @@ class TestFinalPhaseSemantics(unittest.TestCase):
             with self.subTest(raw=raw):
                 with self.assertRaises(LLMParseError):
                     self._run_final("ok", grounding_override=raw)
+
+    def test_observations_over_the_prompt_budget_set_truncation_warning(self) -> None:
+        """ISSUE-019: batch_draft truncates the prompt but reports the cut.
+
+        The batch tool accepts a larger observations payload than the interactive
+        UI (which refuses >80k) and truncates to ``DRAFT_INTERNAL_MAX_CHARS`` for
+        the prompts, surfacing the removed count in ``truncation_warning`` so the
+        saved result and ``grounding_markdown`` banner show it instead of dropping
+        it silently.
+        """
+        from app.documents import DRAFT_INTERNAL_MAX_CHARS
+
+        long = "x" * (DRAFT_INTERNAL_MAX_CHARS + 200)
+        result = self._run_final("raise", observations=long)
+        self.assertGreater(result["truncated_chars"], 0)
+        self.assertEqual(result["input_chars"], DRAFT_INTERNAL_MAX_CHARS + 200)
+        # The warning names the removed count so the operator sees what was cut.
+        self.assertIn("200 characters", result["truncation_warning"])
+        self.assertIn(f"{DRAFT_INTERNAL_MAX_CHARS:,}", result["truncation_warning"])
+        self.assertIn("truncated", result["truncation_warning"].lower())
+        # The banner rides into the grounding markdown, exactly as it would on
+        # the interactive draft path.
+        self.assertIn("Truncated observations", result["grounding_markdown"])
+        # The full input is still preserved in the factual_inputs store.
+        self.assertIn("x" * 80, result["factual_inputs"].get("account", "") or "")
 
 
 class TestConfigFromArgs(unittest.TestCase):

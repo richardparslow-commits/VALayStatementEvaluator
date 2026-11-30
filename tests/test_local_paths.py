@@ -14,11 +14,15 @@ binds ``0.0.0.0`` and a loopback UI beside it is not an exposed app.
 
 These tests pin: lsof parsing, marker-probe identification, sidecar
 exclusion, wide-UI refusal, mixed-bind fail-closed, socket-beats-config
-precedence, and the fail-closed reading of a missing/invalid config.
+precedence, the fail-closed reading of a missing/invalid config, and the
+reader's own pilot refusal — the second lock on
+``documents.records_from_local_path``, so a headless caller cannot reach a
+participant's filesystem by skipping the view that normally calls it.
 """
 
 from __future__ import annotations
 
+import os
 import subprocess
 import tempfile
 import unittest
@@ -27,7 +31,7 @@ from unittest import mock
 
 from tests import hermetic  # noqa: F401  (hermetic test session; see tests/hermetic.py)
 
-from app import local_paths
+from app import documents, local_paths, pilot
 
 
 def _lsof_output(*lines: str) -> subprocess.CompletedProcess:
@@ -307,6 +311,75 @@ class TestIsLoopback(unittest.TestCase):
         for address in (None, "", "0.0.0.0", "::", "example.com", "127.0.0.2"):
             with self.subTest(address=address):
                 self.assertFalse(local_paths.is_loopback(address))
+
+
+class TestPilotRefusesLocalPathsDirectly(unittest.TestCase):
+    """The reader carries its own pilot guard, not just the gate that calls it.
+
+    ``is_local_paths_enabled()`` (``app/views/records.py``) is what the UI
+    consults, and it already refuses the whole widget in the controlled pilot.
+    That made the refusal a property of *the caller*: a script, a maintenance
+    harness, or any future import path that called
+    ``documents.records_from_local_path`` straight would read a participant's
+    record files off the pilot host regardless of ``VA_LSE_MODE``. The reader now
+    refuses for itself, before it resolves the path, and the refusal names no
+    path — logging one would put a participant's directory layout in a log line.
+    """
+
+    def _record_file(self, workdir: str) -> Path:
+        path = Path(workdir) / "record.txt"
+        path.write_text(
+            "Synthetic observation used only by the direct-call guard test.\n",
+            encoding="utf-8",
+        )
+        return path
+
+    def test_direct_call_is_refused_even_with_the_local_paths_flag(self) -> None:
+        """The flag and a loopback bind do not open the door in the pilot."""
+        with tempfile.TemporaryDirectory() as workdir:
+            path = self._record_file(workdir)
+            with mock.patch.dict(
+                os.environ,
+                {"VA_LSE_MODE": "controlled-pilot", "VA_LSE_ALLOW_LOCAL_PATHS": "1"},
+                clear=False,
+            ), mock.patch.object(
+                local_paths, "server_bind_address", return_value="127.0.0.1"
+            ):
+                self.assertTrue(pilot.enabled())
+                with self.assertRaises(pilot.PilotBlocked) as caught:
+                    documents.records_from_local_path(str(path))
+                message = str(caught.exception)
+                self.assertEqual(message, documents.LOCAL_PATH_PILOT_REFUSAL)
+                self.assertNotIn(str(path), message)
+
+    def test_refusal_lands_before_the_path_is_resolved_or_read(self) -> None:
+        """A refusal is a refusal: it is not an extraction failure in disguise."""
+        with tempfile.TemporaryDirectory() as workdir:
+            self._record_file(workdir)
+            with mock.patch.dict(
+                os.environ, {"VA_LSE_MODE": "controlled-pilot"}, clear=False
+            ), mock.patch.object(
+                documents,
+                "_expand_and_extract",
+                side_effect=AssertionError("extracted during a pilot refusal"),
+            ):
+                # A path that does not exist would otherwise raise
+                # ExtractionError: PilotBlocked here proves the guard is the
+                # first thing the function does.
+                with self.assertRaises(pilot.PilotBlocked):
+                    documents.records_from_local_path("/nonexistent/records/folder")
+                with self.assertRaises(pilot.PilotBlocked):
+                    documents.records_from_local_path(workdir)
+
+    def test_synthetic_mode_still_reads_local_paths(self) -> None:
+        """The guard is mode-scoped: the trusted local tier is unchanged."""
+        with tempfile.TemporaryDirectory() as workdir:
+            path = self._record_file(workdir)
+            with mock.patch.dict(os.environ, {"VA_LSE_MODE": "synthetic"}, clear=False):
+                documents_read, skipped = documents.records_from_local_path(str(path))
+            self.assertEqual(len(documents_read), 1)
+            self.assertEqual(skipped, [])
+            self.assertEqual(documents_read[0].filename, "record.txt")
 
 
 if __name__ == "__main__":  # pragma: no cover

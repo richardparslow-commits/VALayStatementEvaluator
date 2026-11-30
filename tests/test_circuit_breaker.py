@@ -117,34 +117,79 @@ class TestCircuitBreakerUnit(unittest.TestCase):
             breaker.record_failure()
         self.assertEqual(breaker.state, "OPEN")
 
-    def test_half_open_admits_every_call_until_a_verdict_is_reported(self) -> None:
-        """HALF_OPEN is a permissive trial, not one metered probe slot.
+    def test_half_open_admits_a_single_probe_then_fails_fast_while_in_flight(self) -> None:
+        """HALF_OPEN meters ONE recovery probe at a time (ISSUE-013).
 
-        A slot whose holder never reports back (a cancelled or crashed call)
-        would wedge the breaker shut for the life of the process, so the trial
-        instead admits every caller — bounded in practice by the concurrency
-        limiter and rate gate — and the first reported verdict ends it. The
-        module docstring once promised "lets one probe through"; this pins the
-        real contract so the docs and the gate cannot drift apart again.
+        The OPEN -> HALF_OPEN transition admits the single probe and records its
+        start; while that probe is undecided, a concurrent caller must fail fast
+        instead of sending a full concurrency burst at a recovering endpoint.
         """
-        breaker = CircuitBreaker(failure_threshold=2, recovery_timeout=0.05, name="t")
+        breaker = CircuitBreaker(failure_threshold=2, recovery_timeout=0.2, name="t")
         with self.assertLogs("app.circuit_breaker", level="WARNING"):
             breaker.record_failure()
             breaker.record_failure()
-        time.sleep(0.08)
+        self.assertEqual(breaker.state, "OPEN")
+        time.sleep(0.25)
         with self.assertLogs("app.circuit_breaker", level="WARNING"):
-            self.assertTrue(breaker.allow_request())  # transitions to HALF_OPEN
+            self.assertTrue(breaker.allow_request())  # -> HALF_OPEN, probe admitted
         self.assertEqual(breaker.state, "HALF_OPEN")
-        # Every concurrent caller is admitted while the trial is undecided —
-        # a metered probe slot would refuse the second one.
-        self.assertTrue(breaker.allow_request())
-        self.assertTrue(breaker.allow_request())
+        self.assertIsNotNone(breaker._half_open_probe_started_at)
+        # A second concurrent caller is refused while the probe is in flight.
+        self.assertFalse(breaker.allow_request())
+        self.assertFalse(breaker.allow_request())
+        # ...and a caller through the real gate gets CircuitBreakerOpenError.
+        with self.assertRaises(CircuitBreakerOpenError):
+            breaker.check_or_raise()
         self.assertEqual(breaker.state, "HALF_OPEN")
-        # The first reported verdict ends the trial, for every waiter at once.
+
+    def test_half_open_anti_wedge_lease_expiry_admits_a_fresh_probe(self) -> None:
+        """A probe that never reports back cannot wedge recovery shut (ISSUE-021)."""
+        breaker = CircuitBreaker(failure_threshold=2, recovery_timeout=0.08, name="t")
+        with self.assertLogs("app.circuit_breaker", level="WARNING"):
+            breaker.record_failure()
+            breaker.record_failure()
+        time.sleep(0.12)
+        with self.assertLogs("app.circuit_breaker", level="WARNING"):
+            self.assertTrue(breaker.allow_request())  # -> HALF_OPEN, probe admitted
+        # In flight: concurrent callers refused.
+        self.assertFalse(breaker.allow_request())
+        # Lease expires without a verdict: a fresh probe is admitted.
+        time.sleep(0.12)
+        self.assertTrue(breaker.allow_request())
+        self.assertFalse(breaker.allow_request())  # and the new probe is in flight again
+
+    def test_half_open_probe_success_closes_and_clears_unhealthy_since(self) -> None:
+        """A successful probe closes the breaker and resets the failover clock."""
+        breaker = CircuitBreaker(failure_threshold=2, recovery_timeout=0.08, name="t")
+        with self.assertLogs("app.circuit_breaker", level="WARNING"):
+            breaker.record_failure()
+            breaker.record_failure()
+        self.assertIsNotNone(breaker.unhealthy_for_seconds())
+        time.sleep(0.12)
+        with self.assertLogs("app.circuit_breaker", level="WARNING"):
+            breaker.allow_request()  # -> HALF_OPEN, probe admitted
+        with self.assertLogs("app.circuit_breaker", level="WARNING"):
+            breaker.record_success()
+        self.assertEqual(breaker.state, "CLOSED")
+        self.assertIsNone(breaker._half_open_probe_started_at)
+        # Genuine recovery only: the failover clock is cleared now, not earlier.
+        self.assertIsNone(breaker.unhealthy_for_seconds())
+
+    def test_half_open_probe_failure_reopens_without_clearing_unhealthy_since(self) -> None:
+        """A failed probe re-opens and keeps the failover clock running."""
+        breaker = CircuitBreaker(failure_threshold=2, recovery_timeout=0.08, name="t")
+        with self.assertLogs("app.circuit_breaker", level="WARNING"):
+            breaker.record_failure()
+            breaker.record_failure()
+        time.sleep(0.12)
+        with self.assertLogs("app.circuit_breaker", level="WARNING"):
+            breaker.allow_request()  # -> HALF_OPEN, probe admitted
         with self.assertLogs("app.circuit_breaker", level="WARNING"):
             breaker.record_failure()
         self.assertEqual(breaker.state, "OPEN")
-        self.assertFalse(breaker.allow_request(), "re-opened for a full window")
+        self.assertIsNone(breaker._half_open_probe_started_at)
+        # A failed probe is not a recovery: the clock is NOT cleared.
+        self.assertIsNotNone(breaker.unhealthy_for_seconds())
 
     def test_state_changes_log_at_warning(self) -> None:
         breaker = CircuitBreaker(failure_threshold=1, recovery_timeout=60, name="t")

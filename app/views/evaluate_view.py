@@ -138,6 +138,26 @@ _SCORE_BAND_DISPLAY = {
 }
 
 
+def _restore_eval_paste() -> str:
+    """Render the paste box and return its current value (ISSUE-023).
+
+    The box is seeded from the saved snapshot ``_eval_paste_saved`` exactly once
+    per session (the first time it is shown). After that the live widget value is
+    the source of truth, so a value the user deliberately edited, cleared or
+    re-pasted in the active box is never clobbered by a stale snapshot. ``st`` is
+    the module-level mock so a test can drive this helper in isolation.
+    """
+    if not st.session_state.get("_eval_paste_seeded"):
+        if "_eval_paste_saved" in st.session_state:
+            st.session_state["eval_paste"] = st.session_state["_eval_paste_saved"]
+        st.session_state["_eval_paste_seeded"] = True
+    statement_text = st.text_area(
+        "Paste the full lay/witness statement", height=260, key="eval_paste"
+    )
+    st.session_state["_eval_paste_saved"] = statement_text
+    return statement_text
+
+
 def render_evaluate_tab() -> None:
     """Render the Evaluate tab (input, run button, cached results)."""
     st.subheader("Step 1 — Provide the lay statement")
@@ -147,12 +167,7 @@ def render_evaluate_tab() -> None:
     statement_text = ""
     statement_source = None
     if mode == "Paste text":
-        if "eval_paste" not in st.session_state and "_eval_paste_saved" in st.session_state:
-            st.session_state["eval_paste"] = st.session_state["_eval_paste_saved"]
-        statement_text = st.text_area(
-            "Paste the full lay/witness statement", height=260, key="eval_paste"
-        )
-        st.session_state["_eval_paste_saved"] = statement_text
+        statement_text = _restore_eval_paste()
     else:
         files = st.file_uploader(
             "Upload the statement (PDF, TXT, MD, DOCX)",

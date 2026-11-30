@@ -8,6 +8,17 @@ format, for alerting on trends rather than polling JSON). All three respond in
 ``?probe=1`` — see :mod:`app.metrics` and
 :meth:`app.job_queue.JobBackend.health` for why that constraint is load-bearing.
 
+None of them answers 500 because an optional subsystem could not be imported or
+reported: liveness stays 200 with a ``degraded`` note naming what is missing,
+readiness answers 503 (which is what "cannot confirm readiness" means), and a
+scrape renders what it can. A 500 from a probe route is an instruction to remove
+the pod from service and restart it, and a broken optional import is not that.
+
+The sidecar is disabled by setting its port to 0 — ``VA_LSE_HEALTH_PORT=0`` for
+the web tier, ``VA_LSE_WORKER_HEALTH_PORT=0`` for a worker. That is honoured in
+:func:`start_health_server` itself, so it holds for every caller and no socket is
+bound at all.
+
 The server is stdlib-only (``http.server``) and runs on a daemon thread so it
 never blocks Streamlit. Readiness is cached (TTL 30s) and the upstream
 ``GET {base_url}/models`` probe uses a 1.4s socket timeout so the handler can
@@ -66,20 +77,37 @@ _thread: threading.Thread | None = None
 
 # --------------------------------------------------------------- probe helpers
 
+#: The port value that means "no sidecar at all" (ISSUE-005, ISSUE-022(c)).
+#: ``VA_LSE_HEALTH_PORT=0`` and ``VA_LSE_WORKER_HEALTH_PORT=0`` are documented as
+#: the way to keep three unauthenticated routes off a machine entirely, so 0 is
+#: honoured wherever the port is resolved — not only in the launcher that
+#: happened to check for it first.
+DISABLED_PORT = 0
+
+
 def _health_port() -> int:
+    """Resolve the sidecar port from the environment. ``0`` means disabled.
+
+    A deliberately-configured 0 is an answer, not a typo: it is the documented
+    "disabled" value (``app/config.py:HEALTH_PORT``), and until now only
+    ``run_app.py`` honoured it — any other caller of ``start_health_server()``
+    got 8001 listening anyway. Values that are not a port at all still fall
+    through to the config default.
+    """
     raw = os.getenv("VA_LSE_HEALTH_PORT", "").strip()
     if raw:
+        value: int | None
         try:
             value = int(raw)
-            if 1 <= value <= 65535:
-                return value
         except ValueError:
-            pass
+            value = None
+        if value is not None and DISABLED_PORT <= value <= 65535:
+            return value
     # Fallback: try config.HEALTH_PORT if config is importable, else 8001.
     try:
         from .config import HEALTH_PORT  # local import to avoid cycle at import time
 
-        if isinstance(HEALTH_PORT, int) and 1 <= HEALTH_PORT <= 65535:
+        if isinstance(HEALTH_PORT, int) and DISABLED_PORT <= HEALTH_PORT <= 65535:
             return int(HEALTH_PORT)
     except Exception:  # noqa: BLE001
         pass
@@ -245,13 +273,49 @@ def cached_readiness_state() -> bool | None:
         return _cached_ready
 
 
-def _health_payload(*, probe_cache: bool = False, probe_queue: bool = False) -> dict[str, Any]:
-    payload: dict[str, Any] = {
+def _base_payload() -> dict[str, Any]:
+    """The part of every probe body that cannot fail: no imports, no I/O.
+
+    Both the healthy and the degraded shape of ``/health`` start here, so a
+    handler that has lost access to every optional subsystem can still answer
+    liveness with the two fields an orchestrator reads.
+    """
+    return {
         "status": "ok",
         "service": "va-lay-statement-evaluator",
         "uptime_s": int(time.time() - _STARTED_WALL),
         "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
     }
+
+
+def _health_payload(*, probe_cache: bool = False, probe_queue: bool = False) -> dict[str, Any]:
+    """Assemble the ``/health`` body. Never raises — that is the contract.
+
+    ``/health`` is the liveness probe: a kubelet polls it every 10s and a 500 is
+    an instruction to restart the pod. Every value below is therefore optional,
+    and each block answers with its own "unavailable" shape if it cannot be
+    computed — including the *import* of the subsystem, which is what this
+    function used to get wrong (ISSUE-004, ISSUE-016): ``queue_policy`` and
+    ``pilot`` were imported outside a guard, so one broken dependency in an image
+    turned a healthy, serving process into a failing liveness probe and a
+    removed load-balancer target. The outer guard is the net under the nets: if a
+    future block is added unguarded, liveness still answers 200 and reports the
+    type that could not be assembled (type only — an exception message can carry
+    record text, and this endpoint is unauthenticated).
+    """
+    payload = _base_payload()
+    try:
+        _add_feature_status(payload, probe_cache=probe_cache, probe_queue=probe_queue)
+    except Exception as exc:  # noqa: BLE001 - liveness answers 200 or not at all
+        logger.warning("health payload degraded: %s", type(exc).__name__)
+        payload["degraded"] = type(exc).__name__
+    return payload
+
+
+def _add_feature_status(
+    payload: dict[str, Any], *, probe_cache: bool, probe_queue: bool
+) -> None:
+    """Add one status block per subsystem, each import and call guarded."""
     # Include shared cache status when available.
     try:
         from .shared_cache import get_cache as _gc
@@ -263,18 +327,26 @@ def _health_payload(*, probe_cache: bool = False, probe_queue: bool = False) -> 
     # runs are being handed to a worker (and how deep that backlog is). The
     # backlog itself is only read for a local backend or when probe_queue is set,
     # because reading it on a remote tier is a network round trip on the liveness
-    # path — see JobBackend.health.
-    from .queue_policy import synthetic_mode
-    if not synthetic_mode():
-        payload["job_queue"] = {"backend": "excluded", "enabled": False,
+    # path — see JobBackend.health. The guard covers the import too:
+    # ``queue_policy`` is optional *to this endpoint* even though the app needs it.
+    try:
+        from .queue_policy import synthetic_mode
+
+        queue_policy_resolved = synthetic_mode()
+    except Exception:  # noqa: BLE001
+        payload["job_queue"] = {"backend": "unavailable", "enabled": False,
                                 "depth": None, "depth_source": "not_probed"}
     else:
-        try:
-            from .job_queue import get_job_backend as _gjb
+        if not queue_policy_resolved:
+            payload["job_queue"] = {"backend": "excluded", "enabled": False,
+                                    "depth": None, "depth_source": "not_probed"}
+        else:
+            try:
+                from .job_queue import get_job_backend as _gjb
 
-            payload["job_queue"] = _gjb().health(probe=probe_queue)
-        except Exception:  # noqa: BLE001
-            payload["job_queue"] = {"backend": "unavailable"}
+                payload["job_queue"] = _gjb().health(probe=probe_queue)
+            except Exception:  # noqa: BLE001
+                payload["job_queue"] = {"backend": "unavailable"}
     # Include tracing status so "why are there no traces?" is answerable from the
     # same endpoint operators already poll. Reports configuration only — no probe
     # of the collector, because /health must not block on a network round trip.
@@ -299,10 +371,21 @@ def _health_payload(*, probe_cache: bool = False, probe_queue: bool = False) -> 
         payload["audit_backup"] = _abh()
     except Exception:  # noqa: BLE001
         payload["audit_backup"] = {"status": "unavailable"}
-    from . import pilot
-    if pilot.enabled():
-        from .log_retention import retention_health
-        payload["pilot_log_retention"] = retention_health()
+    # Pilot log-retention status: the mode where the local log age limit *is*
+    # the privacy control, so "is it running?" has to be answerable from here.
+    # The import is guarded for the same reason as the queue block above
+    # (ISSUE-016) — a failure here is a missing report, never a failed probe —
+    # and the fallback mirrors ``retention_health``'s own keys so a reader of
+    # ``active`` keeps reading the same thing: the sweep is not known to be on.
+    try:
+        from . import pilot
+
+        if pilot.enabled():
+            from .log_retention import retention_health
+
+            payload["pilot_log_retention"] = retention_health()
+    except Exception:  # noqa: BLE001
+        payload["pilot_log_retention"] = {"active": False, "reason": "unavailable"}
     # Free space on the log volume. "No protection against disk-space exhaustion"
     # is answered by making it observable: below VA_LSE_DISK_MIN_FREE_BYTES this
     # reports below_floor, and audit.write_failures says whether it is already
@@ -344,7 +427,6 @@ def _health_payload(*, probe_cache: bool = False, probe_queue: bool = False) -> 
         payload["extractor"] = _eh()
     except Exception:  # noqa: BLE001
         payload["extractor"] = {"mode": "unavailable"}
-    return payload
 
 
 def _ready_payload(ready: bool, detail: str) -> dict[str, Any]:
@@ -356,10 +438,46 @@ def _ready_payload(ready: bool, detail: str) -> dict[str, Any]:
     return base
 
 
+def _degraded_payload(exc: BaseException) -> dict[str, Any]:
+    """The liveness body for when the feature blocks could not be assembled.
+
+    The status stays ``ok`` because liveness is a statement about the *process*,
+    not about every subsystem inside it: "ok, degraded" means serving with an
+    incomplete report, while a 500 means "take this out of the pool and restart
+    it" — the wrong instruction for a healthy pod, and fatal for one that is
+    mid-drain. Only the exception type is reported: messages can carry record
+    text, and these three routes are unauthenticated.
+    """
+    payload = _base_payload()
+    payload["degraded"] = type(exc).__name__
+    return payload
+
+
+#: Mirrors ``app.metrics.CONTENT_TYPE`` so a scrape still gets a valid content
+#: type when the metrics module is itself the thing that could not be imported.
+FALLBACK_METRICS_CONTENT_TYPE = "text/plain; version=0.0.4; charset=utf-8"
+
+#: The exposition a scrape gets if the renderer is unavailable: valid text
+#: format, one declared gauge, and the same meaning the healthy renderer gives
+#: ``va_lse_up`` — the sidecar is serving.
+DEGRADED_METRICS_TEXT = (
+    "# HELP va_lse_up Liveness of the health sidecar process.\n"
+    "# TYPE va_lse_up gauge\n"
+    "va_lse_up 1\n"
+)
+
+
 # ------------------------------------------------------------------ handler
 
 class _HealthHandler(BaseHTTPRequestHandler):
-    """Handles GET /health, GET /ready (and HEAD for probes that use it)."""
+    """Handles GET /health, GET /ready (and HEAD for probes that use it).
+
+    None of the three probe routes answers 500 for a feature failure
+    (ISSUE-004, ISSUE-016): liveness is 200, metrics is 200 with whatever could
+    be rendered, readiness is 200 or 503. A 500 is only what a request this
+    handler cannot serve gets — the one case where that status is a useful
+    instruction to the caller.
+    """
 
     def do_GET(self) -> None:  # noqa: N802
         self._handle(get_body=True)
@@ -379,16 +497,29 @@ class _HealthHandler(BaseHTTPRequestHandler):
         started = time.monotonic()
         try:
             if path == HEALTH_PATH:
-                payload = _health_payload(probe_queue=probe)
+                # Liveness. ``_health_payload`` guards every block it adds, so
+                # this inner net is only for a defect in the assembler itself —
+                # and the answer is still 200 with the fields a probe reads.
+                try:
+                    payload = _health_payload(probe_queue=probe)
+                except Exception as exc:  # noqa: BLE001
+                    payload = _degraded_payload(exc)
                 body = json.dumps(payload).encode("utf-8")
                 self._send_json(200, body, get_body=get_body)
                 logger.debug("health probe path=%s status=200", path)
                 return
             if path == METRICS_PATH:
-                from .metrics import CONTENT_TYPE as _metrics_ct
-                from .metrics import render_prometheus as _render
+                try:
+                    from .metrics import CONTENT_TYPE as _metrics_ct
+                except Exception:  # noqa: BLE001
+                    _metrics_ct = FALLBACK_METRICS_CONTENT_TYPE
+                try:
+                    from .metrics import render_prometheus as _render
 
-                text = _render(_health_payload(probe_queue=probe))
+                    text = _render(_health_payload(probe_queue=probe))
+                except Exception as exc:  # noqa: BLE001 - a scrape answers 200 or not at all
+                    logger.warning("metrics scrape degraded: %s", type(exc).__name__)
+                    text = DEGRADED_METRICS_TEXT
                 body = text.encode("utf-8")
                 self._send(200, body, _metrics_ct, get_body=get_body)
                 logger.debug("metrics scrape path=%s status=200 probe=%s", path, probe)
@@ -398,27 +529,37 @@ class _HealthHandler(BaseHTTPRequestHandler):
                 # load-balancer pool so no new work is routed to it.  Liveness
                 # (/health) stays 200 — the process is still alive and draining.
                 draining = False
+                inflight: int | None = None
                 try:
-                    from .shutdown import is_shutting_down, inflight_count
+                    from .shutdown import inflight_count, is_shutting_down
 
                     draining = is_shutting_down()
+                    if draining:
+                        inflight = inflight_count()
                 except Exception:  # noqa: BLE001
-                    pass
+                    draining = False
                 if draining:
-                    detail = f"draining — {inflight_count()} inflight run(s) finishing before SIGKILL"
+                    counted = "an unknown number of" if inflight is None else inflight
+                    detail = f"draining — {counted} inflight run(s) finishing before SIGKILL"
                     payload = _ready_payload(False, detail)
                     body = json.dumps(payload).encode("utf-8")
                     self._send_json(503, body, get_body=get_body)
                     logger.warning(
                         "readiness probe draining inflight=%s status=503",
-                        inflight_count(),
+                        inflight,
                         extra={"phase": "health", "status": "draining", "duration_ms": int((time.monotonic() - started) * 1000)},
                     )
                     return
                 # Serve cached readiness but refresh on background if stale?
                 # For correctness we refresh synchronously — still <2s because
-                # the probe itself is bounded to 1.4s.
-                ready, detail = _cached_readiness()
+                # the probe itself is bounded to 1.4s. A probe that cannot answer
+                # says "not ready" (503), which is true and keeps the route out
+                # of 500-land (ISSUE-016).
+                try:
+                    ready, detail = _cached_readiness()
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("readiness probe degraded: %s", type(exc).__name__)
+                    ready, detail = False, f"readiness unavailable ({type(exc).__name__})"
                 payload = _ready_payload(ready, detail)
                 body = json.dumps(payload).encode("utf-8")
                 status = 200 if ready else 503
@@ -466,12 +607,22 @@ class _HealthHandler(BaseHTTPRequestHandler):
 def start_health_server(
     port: int | None = None, *, host: str | None = None
 ) -> ThreadingHTTPServer | None:
-    """Start the health sidecar (idempotent). Returns the server or None on failure.
+    """Start the health sidecar (idempotent). Returns the server or None.
 
     Binds to ``host:port``, where ``None`` means "resolve from the environment"
     (:func:`_health_port` and :func:`_health_host`) and an explicit value wins
     over it, so a test or an embedder can pin the socket regardless of what is
     exported in the surrounding shell.
+
+    ``port == 0`` — passed explicitly, as ``app/worker.py`` does, or resolved
+    from ``VA_LSE_HEALTH_PORT=0`` / ``VA_LSE_WORKER_HEALTH_PORT=0`` — means
+    "disabled": the function returns None and binds nothing. That is the
+    documented meaning of those knobs, and enforcing it here rather than in each
+    launcher is what stops a worker, a script or an embedder from putting an
+    unauthenticated probe route up anyway (ISSUE-005, ISSUE-022(c)). 0 is
+    therefore *not* the socket layer's "pick me a free port" sentinel on this
+    function; a caller that wants an ephemeral port asks the OS for one first
+    (see ``tests/health_fixtures.py``).
 
     If the address cannot be bound the function logs a warning and returns None —
     the Streamlit app still starts (health is best-effort).
@@ -482,6 +633,14 @@ def start_health_server(
 
     chosen_port = int(port) if port is not None else _health_port()
     chosen_host = host if host is not None else _health_host()
+
+    if chosen_port <= DISABLED_PORT:
+        logger.info(
+            "health sidecar disabled: port %d means no sidecar, nothing bound "
+            "(GET /health, GET /ready, GET /metrics are not served)",
+            chosen_port,
+        )
+        return None
 
     try:
         server = ThreadingHTTPServer((chosen_host, chosen_port), _HealthHandler)

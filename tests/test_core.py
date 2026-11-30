@@ -18,6 +18,7 @@ from tests.ingestion_fixtures import CONTENT_TYPES, RELATIONSHIPS
 from app.documents import (  # noqa: E402
     ExtractionError,
     _read_docx_member_limited,
+    _paragraph_fingerprint,
     chunk_page_labelled_text,
     iter_page_labelled_chunks,
     extract_document,
@@ -36,6 +37,9 @@ from app.medical_review import (  # noqa: E402
     _dedupe_facts,
     _merge_facts,
     _norm_key,
+    _tokens,
+    _tokens_cached,
+    _tokens_uncached,
     review_medical_records,
 )
 
@@ -430,6 +434,24 @@ class TestChunking(unittest.TestCase):
         for token in text.split()[:100]:
             self.assertIn(token, union)
 
+    def test_hard_cut_chunks_never_exceed_max_chars(self):
+        """A pure hard-cut corpus yields chunks of exactly max_chars, not +1.
+
+        The old cutter added ``+ 1`` on the hard-cut fallback too, so a
+        ``max_chars`` cut produced ``max_chars + 1`` characters and every later
+        boundary drifted off by one (ISSUE-011).
+        """
+        text = "x" * 2000  # no paragraph or sentence boundary to cut on
+        chunks = chunk_page_labelled_text(text, max_chars=1600)
+        self.assertGreater(len(chunks), 1)
+        self.assertEqual(len(chunks[0].text), 1600)
+        for chunk in chunks:
+            self.assertLessEqual(len(chunk.text), 1600)
+        # And a delimiter cut is still allowed to land at the boundary.
+        delimited = "A" * 1599 + ". " + "B" * 500
+        delimited_chunks = chunk_page_labelled_text(delimited, max_chars=1600)
+        self.assertLessEqual(len(delimited_chunks[0].text), 1600)
+
 
 class TestStreamingChunking(unittest.TestCase):
     """The streaming chunker must produce byte-identical chunks to the joined
@@ -580,19 +602,35 @@ class TestStreamingChunking(unittest.TestCase):
         and the streamer must too, or it emits a phantom 400-char final chunk.
 
         Constructed so the virtual corpus (marker + newline + text) is exactly
-        ``max_chars + 1`` characters with no paragraph or sentence cut inside
-        the window: the only possible cut is the hard cut, and it lands one
-        past the corpus end.
+        ``max_chars`` characters with no paragraph or sentence cut inside the
+        window: the only possible cut is the hard cut, and it lands exactly at
+        the corpus end (ISSUE-011 — the hard cut is max_chars long, not
+        max_chars + 1).
         """
         from app.documents import DocumentPage
 
         marker_probe = DocumentPage("x.pdf", 1, "")
-        text = "A" * (8001 - len(marker_probe.marker) - 1)
+        text = "A" * (8000 - len(marker_probe.marker) - 1)
         page = DocumentPage("x.pdf", 1, text)
         chunks = list(iter_page_labelled_chunks([page]))
         reference = chunk_page_labelled_text(page.marker + chr(10) + text)
         self.assertEqual([c.text for c in chunks], [c.text for c in reference])
         self.assertEqual(len(chunks), 1)
+        # The single chunk is exactly the whole corpus: a max_chars-long hard cut.
+        self.assertEqual(len(chunks[0].text), len(page.marker) + 1 + len(text))
+
+    def test_hard_cut_past_budget_stays_byte_identical_and_within_budget(self):
+        """Both cutters hard-cut at max_chars (not max_chars + 1) identically."""
+        from app.documents import DocumentPage
+
+        text = "A" * 2000  # pure hard-cut corpus: no paragraph or sentence break
+        page = DocumentPage("x.pdf", 1, text)
+        streamed = list(iter_page_labelled_chunks([page], max_chars=1600))
+        reference = chunk_page_labelled_text(page.marker + chr(10) + text, max_chars=1600)
+        self.assertEqual([c.text for c in streamed], [c.text for c in reference])
+        self.assertGreater(len(streamed), 1)
+        for chunk in streamed:
+            self.assertLessEqual(len(chunk.text), 1600)
 
 
 class TestConfigParsing(unittest.TestCase):
@@ -1366,6 +1404,142 @@ class TestLargeRecordPipeline(unittest.TestCase):
         second = paragraph_index(doc)
         self.assertIs(first, second)
         self.assertEqual(len(first), 2)
+
+    # ------------------------------------------------- ISSUE-003 / ISSUE-015
+    def test_oversized_text_bypasses_the_lru_token_cache(self):
+        """Strings over the cap are tokenized but never pinned as cache keys."""
+        large = ("Lung function study number " + str(123456789)) * 300
+        self.assertGreater(len(large), 4_096)
+        _tokens_cached.cache_clear()
+        try:
+            before = _tokens_cached.cache_info().currsize
+            result = _tokens(large)
+            after = _tokens_cached.cache_info().currsize
+            # Accuracy: identical to the uncached tokenizer.
+            self.assertEqual(result, _tokens_uncached(large))
+            self.assertIn("lung", result)
+            self.assertIn("123456789", result)
+            # The oversized string was NOT added to the LRU cache.
+            self.assertEqual(after, before)
+        finally:
+            _tokens_cached.cache_clear()
+
+    def test_small_text_still_uses_the_lru_token_cache(self):
+        """Below the cap the cache is used, so repeated phrases hit it."""
+        small = "knee pain" * 5  # well under the cap
+        self.assertLessEqual(len(small), 4_096)
+        _tokens_cached.cache_clear()
+        try:
+            first = _tokens(small)
+            self.assertEqual(first, _tokens_uncached(small))
+            self.assertEqual(_tokens_cached.cache_info().currsize, 1)
+        finally:
+            _tokens_cached.cache_clear()
+
+    def test_keyword_overlap_reuses_the_precomputed_token_set(self):
+        """A second keyword_overlap call must not re-tokenize every fact."""
+        import app.medical_review as mr
+
+        facts = [
+            MedicalFact(
+                "2024-01-05", "symptom", "Knee pain variant one noted.", "knee pain quote"
+            ),
+            MedicalFact(
+                "2024-02-10", "diagnosis", "Arthritis stage two reported.", "arthritis"
+            ),
+        ]
+        digest = MedicalDigest(facts=facts)
+        # Populate the memo on the first call.
+        self.assertGreater(digest.keyword_overlap("knee pain arthritis"), 0.0)
+        self.assertIsNotNone(digest._keyword_token_cache)
+
+        # Force the memo to a known value, then prove keyword_overlap consumes it
+        # instead of re-running the per-fact tokenization loop.
+        digest._keyword_token_cache = (len(digest.facts), frozenset({"knee", "pain"}))
+        seen: list[str] = []
+        real_tokens = mr._tokens
+
+        def spy(text: str):
+            seen.append(text)
+            return real_tokens(text)
+
+        with patch.object(mr, "_tokens", spy):
+            digest.keyword_overlap("knee pain")
+        # Only the query is tokenized; the fact descriptions/quotes are not,
+        # because the precomputed set is used.
+        self.assertNotIn(facts[0].description, seen)
+        self.assertNotIn(facts[1].description, seen)
+        self.assertNotIn(facts[0].quote, seen)
+
+    def test_keyword_token_cache_invalidates_when_facts_change(self):
+        """Appending a fact invalidates the memo so the new fact is counted."""
+        import app.medical_review as mr
+
+        digest = MedicalDigest(facts=[MedicalFact("2024-01-05", "symptom", "knee pain", "knee")])
+        before = digest.keyword_overlap("lumbago")
+        digest.facts.append(MedicalFact("2024-02-10", "diagnosis", "lumbago", "lumbago"))
+        after = digest.keyword_overlap("lumbago")
+        self.assertGreater(after, before)
+
+    # --------------------------------------------------------- ISSUE-010
+    def test_paragraph_index_hit_does_not_rehash_full_page_text(self):
+        """A cache hit for a source-hashed doc rebuilds a cheap key only."""
+        doc = extract_document(
+            "note.txt",
+            b"First paragraph about knee pain and swelling.\n\n"
+            b"Second paragraph about medication refills.",
+        )
+        self.assertTrue(doc.source_sha256)
+        first = paragraph_index(doc)
+        second = paragraph_index(doc)
+        self.assertIs(first, second)
+        # The fingerprint for a source-hashed doc must not serialize any page's
+        # full text — only its structural (label, length) material.
+        seen_full_text: list[str] = []
+        real_dumps = json.dumps
+
+        def spy(obj, *args, **kwargs):
+            if isinstance(obj, tuple) and len(obj) == 2 and isinstance(obj[1], str) and obj[1]:
+                seen_full_text.append(obj[1])
+            return real_dumps(obj, *args, **kwargs)
+
+        with patch("json.dumps", side_effect=spy):
+            _paragraph_fingerprint(doc)
+        self.assertEqual(seen_full_text, [])
+        self.assertEqual(len(_paragraph_fingerprint(doc)), 64)
+
+    def test_fingerprint_invalidates_on_structure_change(self):
+        """Changing a page's length (same source_sha256) moves the cache key.
+
+        The cheap key trusts ``source_sha256`` to identify the source bytes and
+        uses per-page lengths to catch structural drift, so a page whose text
+        changed — without the source digest changing — must not reuse the old
+        paragraph index.
+        """
+        doc = extract_document("note.txt", b"Alpha paragraph one.\n\nBeta paragraph two.")
+        base = _paragraph_fingerprint(doc)
+        source = doc.source_sha256
+        doc.pages[0].text = doc.pages[0].text + " appended evidence text"
+        self.assertEqual(doc.source_sha256, source)  # the digest is unchanged
+        self.assertNotEqual(base, _paragraph_fingerprint(doc))
+
+    def test_fingerprint_falls_back_to_full_hash_without_source_sha(self):
+        """A hand-built doc with no source_sha256 uses the full-content path."""
+        from app.documents import DocumentPage, ExtractedDocument
+
+        doc = ExtractedDocument("x.pdf", [DocumentPage("x.pdf", 1, "abc")], source_sha256="")
+        seen_full_text: list[str] = []
+        real_dumps = json.dumps
+
+        def spy(obj, *args, **kwargs):
+            if isinstance(obj, tuple) and len(obj) == 2 and isinstance(obj[1], str):
+                seen_full_text.append(obj[1])
+            return real_dumps(obj, *args, **kwargs)
+
+        with patch("json.dumps", side_effect=spy):
+            fp = _paragraph_fingerprint(doc)
+        self.assertIn("abc", seen_full_text)
+        self.assertEqual(len(fp), 64)
 
 
 class TestMergeOutputBudget(unittest.TestCase):

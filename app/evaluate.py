@@ -899,6 +899,15 @@ def _normalize_claims(data: Any) -> list[dict]:
     return normalized
 
 
+#: The closed set of verification verdict labels a verifier may return (and a
+#: validator must accept). Defined here, above every consumer, so there is no
+#: forward reference from ``_normalize_verifications`` to a name declared later
+#: in the module (ISSUE-020).
+VERDICTS: tuple[str, ...] = (
+    "SUPPORTED", "PARTIALLY SUPPORTED", "CONTRADICTED", "NOT FOUND",
+)
+
+
 def _normalize_verifications(data: Any, expected_ids: set[int]) -> list[dict]:
     if not isinstance(data, dict) or not isinstance(data.get("verifications"), list):
         raise LLMParseError("Expected an object containing a verifications list.")
@@ -1579,8 +1588,6 @@ def _verify_claims(
 
 
 # Feature: Evidence Strength Dashboard (F3.S1)
-VERDICTS: tuple[str, ...] = ("SUPPORTED", "PARTIALLY SUPPORTED", "CONTRADICTED", "NOT FOUND")
-
 DEFAULT_RECORD_TYPE = "Other"
 
 # Simple keyword/regex inference of the "record type" a claim most likely

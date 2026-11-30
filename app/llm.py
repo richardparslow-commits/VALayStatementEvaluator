@@ -567,16 +567,19 @@ def _uses_responses_schema(base_url: str) -> bool:
     return _endpoint_schema(base_url) == "responses"
 
 
-def _responses_input(system: str, user: str) -> str:
+def _responses_input(user: str) -> str:
     """Serialize the user turn into the stateless ``input`` string.
 
     The system prompt does NOT travel here: it rides in ``instructions``, the
-    Responses schema's dedicated field, sent by ``_call_openai``. It used to be
-    joined into ``input`` as well — the endpoint accepted the duplication, but
-    it billed the system block twice on every call (this app's digest prompt
-    re-sends the same rubric preamble hundreds of times per run, so the waste
-    was real money at scale). Verified 2026-09-22 against the live endpoint:
-    ``instructions``-only payloads serve correctly, with and without the field.
+    Responses schema's dedicated field, added by the caller
+    (``request["instructions"] = system``). It used to be joined into ``input``
+    as well — the endpoint accepted the duplication, but it billed the system
+    block twice on every call (this app's digest prompt re-sends the same rubric
+    preamble hundreds of times per run, so the waste was real money at scale).
+    Verified 2026-09-22 against the live endpoint: ``instructions``-only
+    payloads serve correctly, with and without the field. The unused ``system``
+    parameter was removed so the seam says what it does: the user turn goes in
+    ``input``, the system prompt goes in ``instructions`` (ISSUE-012).
     """
     return user
 
@@ -1696,7 +1699,7 @@ class LLMClient:
         if _uses_responses_schema(self._endpoint_base_url(endpoint)):
             request: dict[str, Any] = {
                 "model": model,
-                "input": _responses_input(system, user),
+                "input": _responses_input(user),
                 "max_output_tokens": max(1, max_tokens),
                 # The endpoint is stateless for this app's use: every prompt is
                 # fully self-contained, nothing is continued via
@@ -1809,7 +1812,10 @@ class LLMClient:
         unhealthy = primary.unhealthy_for_seconds()
         if unhealthy is None or unhealthy < failover_after_seconds():
             return [PRIMARY_ENDPOINT]
-        if primary.allow_request():
+        # Read-only probe check: the call that actually proceeds admits the probe
+        # through _chat_on_endpoint's check_or_raise, so a concurrent call cannot
+        # consume it here and then have the probe itself refused by the re-check.
+        if primary.should_try_probe():
             return [PRIMARY_ENDPOINT, FALLBACK_ENDPOINT]
         return [FALLBACK_ENDPOINT]
 
@@ -1973,15 +1979,17 @@ class LLMClient:
         try:
             check_pipeline_cancelled()
             # Re-check breaker after queuing — it may have opened while we waited.
+            # This is a *re*-check for a call already admitted above: in HALF_OPEN
+            # the single probe slot belongs to this call, so only a genuine OPEN
+            # fails fast here (a concurrent probe must not consume our slot).
             try:
-                breaker.check_or_raise()
+                breaker.recheck_after_wait()
             except CircuitBreakerOpenError:
                 metrics.observe_breaker_rejection(breaker.name)
                 raise
 
             sys_len = len(system or "")
             user_len = len(user or "")
-            last_error: Exception | None = None
             nudged = False
             t0 = time.perf_counter()
             # Synthetic mode permits disabling the legacy watchdog. Pilot
@@ -2044,13 +2052,18 @@ class LLMClient:
                         _responses_usage_tokens(response) if responses
                         else _usage_tokens(response)
                     )
+                    # Counts, never text (ISSUE-024). This frame is holding a
+                    # record-derived chunk and the model's answer; the tracker's
+                    # contract is that neither is stored, and passing the lengths
+                    # computed above makes that visible at the call site rather
+                    # than relying on the callee to drop them.
                     self.usage.record(
                         model=model,
                         endpoint=endpoint,
                         phase=phase,
-                        system=system,
-                        user=user,
-                        content=content,
+                        system_chars=sys_len,
+                        user_chars=user_len,
+                        content_chars=len(content),
                         prompt_tokens=prompt_tokens,
                         completion_tokens=completion_tokens,
                     )
@@ -2138,7 +2151,6 @@ class LLMClient:
                             # exactly this one follow-up attempt.
                             retriable = True
 
-                    last_error = normalized
                     duration_ms = int((time.perf_counter() - attempt_t0) * 1000)
                     is_last = attempt >= MAX_RETRIES - 1 or not retriable
                     metrics.observe_llm_attempt(phase, "error" if is_last else "retry")
@@ -2238,31 +2250,15 @@ class LLMClient:
                                     },
                                 )
                             wait_with_cancellation(wait)
-            # Exhausted retries — counts as one logical failure for the breaker.
-            breaker.record_failure(
-                reason=_failure_reason(last_error),
-                retriable=bool(getattr(last_error, "retriable", True)),
-            )
-            metrics.observe_llm_call(
-                phase, "error", int((time.perf_counter() - t0) * 1000), endpoint=endpoint
-            )
-            if isinstance(last_error, LLMTimeoutError):
-                raise LLMTimeoutError(
-                    f"LLM call failed after {MAX_RETRIES} attempts: {last_error}",
-                    retriable=True,
-                    status_code=last_error.status_code,
-                    upstream_request_id=last_error.upstream_request_id,
-                )
-            if isinstance(last_error, _ModerationFilteredError):
-                raise last_error
-            if isinstance(last_error, LLMUpstreamError):
-                raise LLMUpstreamError(
-                    f"LLM call failed after {MAX_RETRIES} attempts: {last_error}",
-                    retriable=last_error.retriable,
-                    status_code=last_error.status_code,
-                    upstream_request_id=last_error.upstream_request_id,
-                )
-            raise LLMError(f"LLM call failed after {MAX_RETRIES} attempts: {last_error}")
+            # Exhausted retries. The loop above ALWAYS raises on its last attempt
+            # (``is_last`` is true at ``attempt == MAX_RETRIES - 1``, and a nudge is
+            # only possible strictly before it), so control can never fall out of
+            # the loop's tail. Breaker failure counting happens inside the loop
+            # (the ``is_last and not nudge_next`` branch), so the duplicate
+            # record_failure/metrics/raise that used to sit here were both
+            # unreachable and a double-count had they ever run. This raise is only
+            # a return-exhaustiveness guard for mypy (ISSUE-014).
+            raise AssertionError("unreachable: the retry loop always returns or raises")
         except (CircuitBreakerOpenError, QueueFullError):
             # Re-raise without counting as a breaker failure and without extra logging
             # (concurrency limiter and breaker already logged at WARNING).

@@ -265,17 +265,20 @@ class TestChunkBudgetIsBounded(unittest.TestCase):
                 len(text) // (MIN_CHUNK_CHARS - CHUNK_OVERLAP_CHARS) + 2,
                 msg=f"max_chars={absurd} produced {len(chunks)} chunks",
             )
-            self.assertLessEqual(max(len(chunk.text) for chunk in chunks), MIN_CHUNK_CHARS + 1)
+            self.assertLessEqual(max(len(chunk.text) for chunk in chunks), MIN_CHUNK_CHARS)
 
     def test_the_floor_leaves_a_usable_budget_alone(self) -> None:
         text = "A" * 60_000
+        # A hard cut yields a chunk of exactly the budget (ISSUE-011), never
+        # budget + 1 — the old off-by-one made the effective budget drift one
+        # character per cut.
         self.assertEqual(
             max(len(c.text) for c in chunk_page_labelled_text(text, max_chars=MIN_CHUNK_CHARS)),
-            MIN_CHUNK_CHARS + 1,
+            MIN_CHUNK_CHARS,
         )
         self.assertEqual(
             max(len(c.text) for c in chunk_page_labelled_text(text, max_chars=4 * MIN_CHUNK_CHARS)),
-            4 * MIN_CHUNK_CHARS + 1,
+            4 * MIN_CHUNK_CHARS,
         )
 
     def test_both_cutters_floor_identically(self) -> None:

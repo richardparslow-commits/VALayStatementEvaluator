@@ -225,9 +225,9 @@ class TestResponsesUsage(unittest.TestCase):
         # The system prompt travels in `instructions` only. It used to be joined
         # into `input` as well — the endpoint accepted the duplication but billed
         # the system block twice on every call, and the digest prompt re-sends
-        # its rubric preamble hundreds of times per run.
-        self.assertEqual(llm._responses_input("sys", "usr"), "usr")
-        self.assertEqual(llm._responses_input("", "usr"), "usr")
+        # its rubric preamble hundreds of times per run. The user turn is the
+        # only thing `_responses_input` sees.
+        self.assertEqual(llm._responses_input("usr"), "usr")
 
 
 # ----------------------------------------------------- wire-schema resolution
