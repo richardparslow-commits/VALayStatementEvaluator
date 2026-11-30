@@ -401,9 +401,12 @@ class TestWizardFormSteps(unittest.TestCase):
         self.assertEqual(at.session_state["draft_aa_step"], 1)
 
         # Step 2 renders; fill one question and save.
+        # Streamlit 1.67.0: `at.run()` between a widget select and its form
+        # submit discards the pending widget value (an unsubmitted rerun resets
+        # the select to its last committed state). Step 1 already follows the
+        # correct pattern: set the widget, then click submit — no run between.
         box = at.selectbox(key="draft_aa_cleanliness")
         box.select("Daily")
-        at.run()
         at.button(key="draft_aa_submit_1").click().run()
         self.assertFalse(at.exception, msg=str(at.exception))
         self.assertEqual(

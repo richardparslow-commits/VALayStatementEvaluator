@@ -1,4 +1,4 @@
-"""Bounded signed-cookie adapter for the locked Streamlit 1.63.0 protocol."""
+"""Bounded signed-cookie adapter for the locked Streamlit 1.67.0 protocol."""
 from __future__ import annotations
 
 import base64
@@ -43,7 +43,7 @@ def _decode(raw: str, name: str, secret: str) -> str:
 
 
 def claims(headers: list[str], secret: str, origin: str) -> dict[str, Any]:
-    if version("streamlit") != "1.63.0" or not isinstance(secret, str) or len(secret) < 32:
+    if version("streamlit") != "1.67.0" or not isinstance(secret, str) or len(secret) < 32:
         raise ExportUnavailable("Download unavailable.")
     if len(headers) != 1 or len(headers[0]) > 16384:
         raise ExportUnavailable("Download unavailable.")

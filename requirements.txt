@@ -1,7 +1,7 @@
-streamlit[auth]>=1.62
+streamlit[auth]>=1.67
 watchdog>=2.1.5,<7
 openai>=3.0
-pypdf>=6.0
+pypdf>=6.21.4
 python-dotenv>=1.0
 reportlab>=5.0
 fpdf2>=2.8
@@ -31,4 +31,4 @@ redis>=5.0
 perplexityai>=0.43
 
 # Native OIDC login in the controlled pilot.
-Authlib>=1.8.0
+Authlib>=1.9.1

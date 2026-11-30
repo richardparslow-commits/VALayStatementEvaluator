@@ -7,7 +7,7 @@ committed ``.streamlit/config.toml`` when no UI socket is identifiable yet.
 
 Never from Streamlit's ambient configuration (``tests/test_hermetic.py``
 forbids that read in app code), and never from ``sys.argv``: Streamlit's
-script runner rewrites it (measured 2026-09-21 on Streamlit 1.63.0, the
+script runner rewrites it (measured 2026-09-21 on Streamlit 1.67.0, the
 script sees ``[script_path]``), so an argv-derived address can never see a
 launch flag. Nor from *all* listen sockets: the health sidecar deliberately
 binds ``0.0.0.0`` and a loopback UI beside it is not an exposed app.
