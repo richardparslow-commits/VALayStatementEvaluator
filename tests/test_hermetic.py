@@ -523,7 +523,7 @@ class TestStreamlitStillIgnoresNonSensitiveEnvVars(unittest.TestCase):
 
     ``strip_ambient_config`` removes the names Streamlit honours for a config
     option, and that is adequate only because the environment is consulted for
-    ``sensitive`` options alone — 2 of 343 on Streamlit 1.63.0. Streamlit's own
+    ``sensitive`` options alone — 2 of 343 on Streamlit 1.67.0. Streamlit's own
     documentation has always claimed the wider behaviour (``STREAMLIT_SERVER_PORT``
     is its example, and ``STREAMLIT_CLIENT_SHOW_ERROR_DETAILS`` its worked
     equivalence), and upstream fixing that would be a fix that breaks this suite
@@ -728,7 +728,7 @@ class TestTheDevelopmentLayoutRunnerRefusesAVacuousRun(unittest.TestCase):
     imports the harness would compare one process against itself.
     """
 
-    INSTALL = {"version": "1.63.0", "file": "/tmp/dev-layout/streamlit/__init__.py"}
+    INSTALL = {"version": "1.67.0", "file": "/tmp/dev-layout/streamlit/__init__.py"}
 
     def _report(self, dev_mode: object) -> dict:
         return {**self.INSTALL, "dev_mode": dev_mode}
