@@ -3321,5 +3321,54 @@ class TestResearchEmptyAudit(unittest.TestCase):
         self.assertNotIn("{}", markdown, "the raw audit object was rendered as the answer")
 
 
+class TestEvaluatePasteRestore(unittest.TestCase):
+    """ISSUE-023: the paste box seeds from its snapshot once, then the widget wins."""
+
+    def _view(self):
+        import app.views.evaluate_view as evaluate_view
+
+        return evaluate_view
+
+    def test_seeds_from_snapshot_on_the_first_show(self) -> None:
+        evaluate_view = self._view()
+        st_mock, session = _fake_streamlit()
+        session["_eval_paste_saved"] = "EARLIER_DRAFT"
+        st_mock.text_area.return_value = "EARLIER_DRAFT"
+        with _patch_st(evaluate_view, st_mock):
+            value = evaluate_view._restore_eval_paste()
+        self.assertEqual(value, "EARLIER_DRAFT")
+        self.assertEqual(session["eval_paste"], "EARLIER_DRAFT")
+        self.assertTrue(session["_eval_paste_seeded"])
+        self.assertEqual(session["_eval_paste_saved"], "EARLIER_DRAFT")
+
+    def test_widget_value_wins_over_the_saved_snapshot_after_first_seed(self) -> None:
+        """A stale snapshot must never clobber a value the user re-pasted."""
+        evaluate_view = self._view()
+        st_mock, session = _fake_streamlit()
+        session["_eval_paste_seeded"] = True  # already seeded once this session
+        session["_eval_paste_saved"] = "STALE_SNAPSHOT"
+        session["eval_paste"] = "LIVE_USER_VALUE"  # what the user has in the box
+        st_mock.text_area.return_value = "LIVE_USER_VALUE"
+        with _patch_st(evaluate_view, st_mock):
+            value = evaluate_view._restore_eval_paste()
+        self.assertEqual(value, "LIVE_USER_VALUE")
+        # Not overwritten back to the stale snapshot.
+        self.assertEqual(session["eval_paste"], "LIVE_USER_VALUE")
+        self.assertEqual(session["_eval_paste_saved"], "LIVE_USER_VALUE")
+
+    def test_an_edited_widget_value_is_kept_on_the_next_rerun(self) -> None:
+        """Editing the box updates the saved snapshot, and the edit is retained."""
+        evaluate_view = self._view()
+        st_mock, session = _fake_streamlit()
+        session["_eval_paste_seeded"] = True
+        session["_eval_paste_saved"] = "OLD"
+        session["eval_paste"] = "EDITED"
+        st_mock.text_area.return_value = "EDITED"
+        with _patch_st(evaluate_view, st_mock):
+            evaluate_view._restore_eval_paste()
+        self.assertEqual(session["eval_paste"], "EDITED")
+        self.assertEqual(session["_eval_paste_saved"], "EDITED")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -368,6 +368,17 @@ def _local_records(slot: str) -> list:
                     str(exc), phase="local_records_load", exc=exc, severity="warning"
                 )
             , container=st, method="warning")
+        except pilot.PilotBlocked as exc:
+            # Unreachable in a correctly configured pilot — is_local_run() above
+            # already refuses this whole widget — but the reader now carries its
+            # own guard (app/documents.LOCAL_PATH_PILOT_REFUSAL), and a refusal
+            # raised underneath a stale widget must still land as an attributed
+            # failure rather than as an unhandled exception page.
+            pilot.display(
+                report_failure(
+                    str(exc), phase="local_records_load", exc=exc, severity="error"
+                )
+            , container=st, method="error")
         else:
             st.session_state[import_key] = records
             if skipped:

@@ -160,5 +160,36 @@ class TestDocLinksResolve(unittest.TestCase):
         self.assertEqual(broken, [], "anchors that match no heading:\n  " + "\n  ".join(broken))
 
 
+class TestReadmeLegalCitations(unittest.TestCase):
+    """ISSUE-006: the absence-from-records claim cites the *absence* cases.
+
+    ``Barr v. Nicholson`` is a lay-*competence* case (21 Vet. App. 303), not an
+    absence-is-neutral-evidence case. ARCHITECTURE.md §10 and
+    ``app/knowledge/legal_framework.md`` both state this, and the README's
+    "Legal foundation baked into the tool" section must not drift back into
+    citing Barr for a rule it does not establish — a mis-citation here is a
+    compliance risk precisely because it teaches the wrong legal basis.
+    """
+
+    def test_absence_from_records_line_does_not_cite_barr(self) -> None:
+        text = (PROJECT_ROOT / "README.md").read_text(encoding="utf-8")
+        line = next(
+            ln for ln in text.splitlines() if ln.startswith("- Absence from records")
+        )
+        self.assertIn("Buczynski v. Shinseki", line)
+        self.assertIn("Horn v. Shinseki", line)
+        self.assertIn("Buchanan v. Nicholson", line)
+        self.assertNotIn("Barr", line, "Barr is a lay-competence case, not an absence case")
+
+    def test_barr_is_cited_for_lay_competence_not_absence(self) -> None:
+        text = (PROJECT_ROOT / "README.md").read_text(encoding="utf-8")
+        # Barr belongs on the competent-lay-evidence line alongside Jandreau.
+        competent = next(
+            ln for ln in text.splitlines() if ln.startswith("- Competent lay evidence")
+        )
+        self.assertIn("Barr v. Nicholson", competent)
+        self.assertIn("Jandreau v. Nicholson", competent)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -1,5 +1,8 @@
 """Offline unit tests: relevance search and evaluation report logic."""
+import json
 import sys
+import tempfile
+import threading
 import unittest
 from pathlib import Path
 
@@ -15,6 +18,7 @@ from app.draft import DraftResult, grounding_markdown  # noqa: E402
 from app.evaluate import EvaluationResult, build_report  # noqa: E402
 from app.fetch_client import FetchClient  # noqa: E402
 from app.medical_review import find_relevant_excerpts, retrieve_evidence  # noqa: E402
+from app import watchdog  # noqa: E402
 
 
 class TestRelevanceSearch(unittest.TestCase):
@@ -291,6 +295,59 @@ class TestKnowledgeBase(unittest.TestCase):
         self.assertIn("§ 3.102", rubric)
         self.assertIn("immaterial discrepancies do not destroy credibility", rubric)
         self.assertIn("not calendrical precision", rubric)
+
+
+class TestWatchdogConcurrentWrites(unittest.TestCase):
+    """ISSUE-002: concurrent save_history calls never corrupt usage_history.json.
+
+    ``record_run`` / ``record_calibration`` run on Streamlit render threads and
+    worker threads alike. The previous ``Path.write_text`` truncated the file and
+    wrote in two steps, so two threads interleaving could leave a half-written or
+    empty JSON file — and ``load_history`` would silently drop the entire run
+    history on the next start. The fix writes each snapshot to a private temp
+    file in the same directory and atomically renames it over the target, so a
+    reader always sees one complete document.
+    """
+
+    def test_concurrent_saves_always_leave_valid_json(self) -> None:
+        workdir = tempfile.mkdtemp()
+        path = str(Path(workdir) / "usage_history.json")
+
+        n_threads = 8
+        barrier = threading.Barrier(n_threads)
+        errors: list[BaseException] = []
+
+        def worker(worker_id: int) -> None:
+            history = watchdog.UsageHistory()
+            watchdog.record_run(
+                history, prompt_tokens=worker_id, completion_tokens=worker_id, calls=1
+            )
+            try:
+                barrier.wait(timeout=10)
+                for _ in range(20):
+                    watchdog.save_history(history, path)
+            except BaseException as exc:  # noqa: BLE001 - surface any thread failure
+                errors.append(exc)
+
+        threads = [
+            threading.Thread(target=worker, args=(i,)) for i in range(n_threads)
+        ]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=30)
+        self.assertEqual(errors, [], "a worker failed while writing history")
+
+        # The file must always parse as complete, valid JSON.
+        text = Path(path).read_text(encoding="utf-8")
+        data = json.loads(text)
+        self.assertIn("runs", data)
+        self.assertIn("calibrations", data)
+        self.assertIsInstance(data["runs"], list)
+
+        # No temp files were left behind by the atomic-rename path.
+        leftovers = [p.name for p in Path(workdir).iterdir() if p.name != "usage_history.json"]
+        self.assertEqual(leftovers, [])
 
 
 if __name__ == "__main__":

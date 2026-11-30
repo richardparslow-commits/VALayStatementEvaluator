@@ -749,14 +749,21 @@ def main(argv: list[str] | None = None) -> int:
 
 @synthetic_queue
 def _start_health_server() -> None:
-    """Start the worker's liveness/readiness sidecar (best-effort)."""
-    port = config.JOB_QUEUE_WORKER_HEALTH_PORT
-    if port <= 0:
+    """Start the worker's liveness/readiness sidecar (best-effort).
+
+    ``VA_LSE_WORKER_HEALTH_PORT=0`` is documented as disabling it, and
+    ``app.health.start_health_server`` now enforces that for every caller
+    (ISSUE-005, ISSUE-022(c)) rather than leaving each launcher to remember.
+    The check here is the cheap version of the same rule: it keeps the health
+    import off a worker that has been told not to listen.
+    """
+    from .health import DISABLED_PORT, start_health_server
+
+    if config.JOB_QUEUE_WORKER_HEALTH_PORT <= DISABLED_PORT:
+        logger.info("worker health sidecar disabled (VA_LSE_WORKER_HEALTH_PORT=0)")
         return
     try:
-        from .health import start_health_server
-
-        start_health_server(port)
+        start_health_server(config.JOB_QUEUE_WORKER_HEALTH_PORT)
     except Exception as exc:  # noqa: BLE001 - health is best-effort
         logger.warning("worker health server unavailable: %s", exc)
 

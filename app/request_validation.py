@@ -153,8 +153,10 @@ def validate_evaluation_request(*, statement_text: Any, records: Any, witness: A
 
 
 def validate_draft_request(*, observations: Any, condition: Any, claim_type: Any, witness: Any,
-                           records: Any = None, validate_record_set: bool = True) -> None:
-    validate_text(observations, field="observations", label="The witness's observations", limit=MAX_OBSERVATIONS_PAYLOAD_CHARS)
+                           records: Any = None, validate_record_set: bool = True,
+                           observations_limit: int | None = None) -> None:
+    validate_text(observations, field="observations", label="The witness's observations",
+                  limit=observations_limit if observations_limit is not None else MAX_OBSERVATIONS_PAYLOAD_CHARS)
     for field, label, value in (("condition", "The claimed condition", condition), ("claim_type", "The claim type", claim_type)):
         validate_text(value, field=field, label=label, limit=MAX_FIELD_CHARS)
         message = validate_witness_field(value, field_name=label, max_chars=MAX_FIELD_CHARS)

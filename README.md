@@ -63,10 +63,10 @@ A Streamlit application that performs **exhaustive medical-record review** to:
 
 ## Legal foundation baked into the tool
 
-- Competent lay evidence: 38 C.F.R. § 3.159(a)(2); *Jandreau v. Nicholson*, 492 F.3d 1372 (Fed. Cir. 2007)
+- Competent lay evidence: 38 C.F.R. § 3.159(a)(2); *Jandreau v. Nicholson*, 492 F.3d 1372 (Fed. Cir. 2007); *Barr v. Nicholson*, 21 Vet. App. 303 (2007)
 - Benefit of the doubt: 38 U.S.C. § 5107(b); *Gilbert v. Derwinski*
 - Combat presumption & duty to consider all lay evidence: 38 U.S.C. § 1154(a); *Buchanan v. Nicholson*, 451 F.3d 1331
-- Absence from records ≠ negative evidence: *Barr v. Nicholson*; *Buczynski v. Shinseki*
+- Absence from records ≠ negative evidence: *Buczynski v. Shinseki*; *Horn v. Shinseki*; *Buchanan v. Nicholson*
 - Nexus lay competence limits: *Layno v. Brown*; *Kahana v. Shinseki*; *Davidson v. Shinseki*
 
 Key design rule: a claim absent from the records is reported as **NOT FOUND**, never as

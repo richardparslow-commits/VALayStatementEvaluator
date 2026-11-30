@@ -15,12 +15,20 @@ from __future__ import annotations
 
 import json
 import os
+import tempfile
+import threading
 import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Optional
 
 HISTORY_FILENAME = "usage_history.json"
+
+#: Guards the on-disk history write (ISSUE-002). Streamlit render threads and
+#: worker completion threads both call ``record_run``/``record_calibration`` and
+#: therefore ``save_history`` concurrently. The file write is serialized here so
+#: two threads can never truncate-and-write each other's bytes.
+_SAVE_HISTORY_LOCK = threading.Lock()
 
 
 @dataclass
@@ -122,12 +130,54 @@ def load_history(path: Path | str | None = None) -> UsageHistory:
 
 
 def save_history(history: UsageHistory, path: Path | str | None = None) -> None:
+    """Persist *history* atomically under a process lock (ISSUE-002).
+
+    ``record_run`` / ``record_calibration`` run on Streamlit render threads and
+    worker threads alike, so two threads can reach the disk at once. The previous
+    plain ``Path.write_text`` truncated the file and wrote in two steps, so a
+    concurrent writer could read back a half-written file (or an empty one) and
+    ``load_history`` would silently drop the whole run history on a later start.
+
+    The fix is the standard "temp file in the same directory + atomic rename":
+    a thread writes its complete JSON to a private temporary file, flushes and
+    ``fsync``s it, then ``os.replace`` swaps it over the target in a single
+    atomic step — a reader sees either the old file or the complete new file,
+    never a truncation. The JSON is serialized *before* the lock so threads can
+    build payloads in parallel; the lock serializes only the disk write, and any
+    failure cleans up the temp file so no stray ``usage_history.json.*`` lingers.
+    """
     path = Path(path) if path else history_path()
     payload = {
         "runs": [asdict(r) for r in history.runs],
         "calibrations": [asdict(c) for c in history.calibrations],
     }
-    path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    data = json.dumps(payload, indent=2)
+    directory = path.parent
+    directory.mkdir(parents=True, exist_ok=True)
+    tmp_path: str | None = None
+    with _SAVE_HISTORY_LOCK:
+        try:
+            handle = tempfile.NamedTemporaryFile(
+                mode="w",
+                dir=directory,
+                prefix=f".{path.name}.",
+                suffix=".tmp",
+                delete=False,
+                encoding="utf-8",
+            )
+            tmp_path = handle.name
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+            handle.close()
+            os.replace(tmp_path, path)
+            tmp_path = None  # rename succeeded: nothing left to clean up
+        finally:
+            if tmp_path is not None:
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
 
 
 def record_run(

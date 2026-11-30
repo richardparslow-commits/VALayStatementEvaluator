@@ -20,6 +20,7 @@ from pypdf import PdfReader
 
 from . import config
 from . import ingestion_policy as policy
+from . import pilot
 
 
 class UploadedFile(Protocol):
@@ -883,6 +884,15 @@ def page_limit_message(actual_pages: int, limit: int | None = None) -> str:
     )
 
 
+#: Refusal for a direct call of the local-path reader while the real-data pilot
+#: is open (ISSUE-018). Fixed wording, with no path in it: a refusal that echoed
+#: the path would put a participant's filesystem layout in a log line.
+LOCAL_PATH_PILOT_REFUSAL = (
+    "Reading records directly from a filesystem path is refused in the controlled "
+    "pilot. Upload the records instead."
+)
+
+
 def records_from_local_path(path: str) -> tuple[list[ExtractedDocument], list[str]]:
     """Read supported record files directly from a local file or folder path.
 
@@ -892,9 +902,22 @@ def records_from_local_path(path: str) -> tuple[list[ExtractedDocument], list[st
     preserved; files inside nested subfolders keep their relative path so
     same-named files in different folders do not collide.
 
+    The pilot guard below is the second lock on this door, not the first. The UI
+    gate (``app/views/records.is_local_run``) refuses local imports unless
+    ``VA_LSE_ALLOW_LOCAL_PATHS=1`` is set *and* the server is provably bound to
+    loopback (``app/local_paths.py``), and that gate stays where it is. This one
+    covers the callers that never pass through a view — a script, a headless
+    harness, a future import path — because reading a participant's record files
+    off the pilot host's disk is refused under every configuration, not only
+    under a UI the participant can reach.
+
     Raises ExtractionError if the path does not exist, contains no supported
-    files, or none of the files could be extracted.
+    files, or none of the files could be extracted. Raises PilotBlocked in the
+    controlled-pilot mode, before the path is opened or even resolved.
     """
+    if pilot.enabled():
+        raise pilot.PilotBlocked(LOCAL_PATH_PILOT_REFUSAL)
+
     root = Path(path).expanduser()
     if not root.exists():
         raise ExtractionError(f"Local path not found: {root}")
@@ -1022,14 +1045,20 @@ def chunk_page_labelled_text(text: str, max_chars: int = DEFAULT_CHUNK_CHARS) ->
     while start < len(text):
         end = min(start + max_chars, len(text))
         if end < len(text):
-            # Prefer cutting at a paragraph, then sentence, then hard cut.
+            # Prefer cutting at a paragraph, then sentence, then hard cut. A
+            # delimiter cut lands *at* the boundary (the +1 keeps it in the
+            # chunk so the next chunk re-reads it through the overlap). A hard
+            # cut must NOT get that +1, or the chunk is max_chars+1 long
+            # (ISSUE-011): it advances start by max_chars+1-char steps and every
+            # later boundary drifts off by one.
             window = text[start:end]
             cut = window.rfind("\n\n")
             if cut < max_chars // 2:
                 cut = window.rfind(". ")
             if cut < max_chars // 2:
-                cut = max_chars
-            end = start + cut + 1
+                end = start + max_chars  # hard cut: exactly max_chars
+            else:
+                end = start + cut + 1  # delimiter cut: include the boundary
         chunks.append(text[start:end])
         if end >= len(text):
             break
@@ -1167,13 +1196,17 @@ def _iter_chunk_text(pages: Iterable[DocumentPage], max_chars: int) -> Iterator[
             else:
                 yield window
             break
-        # Prefer cutting at a paragraph, then sentence, then hard cut.
+        # Prefer cutting at a paragraph, then sentence, then hard cut — the
+        # identical rule to the joined path, so the two stay byte-identical.
+        # Delimiter cuts keep the boundary char (+1); a hard cut reads exactly
+        # max_chars (ISSUE-011).
         cut = window.rfind("\n\n")
         if cut < max_chars // 2:
             cut = window.rfind(". ")
         if cut < max_chars // 2:
-            cut = max_chars
-        end = start + cut + 1
+            end = start + max_chars  # hard cut: exactly max_chars
+        else:
+            end = start + cut + 1  # delimiter cut: include the boundary
         yield cutter._read(start, end)
         if cutter._exhausted and end >= cutter._filled:
             break  # the cut consumed the corpus: no overlap-tail iteration
@@ -1315,25 +1348,55 @@ def _cached_paragraph_chars() -> int:
     )
 
 
+def _paragraph_fingerprint(doc: ExtractedDocument) -> str:
+    """A cache fingerprint for ``paragraph_index`` that does not re-hash every
+    page's text on each lookup.
+
+    When the document carries ``source_sha256`` (every extracted document does —
+    see ``extract_document``), the bytes are already uniquely identified, so the
+    key only needs the source digest plus the cheap structure that determines the
+    split (page count, labels, per-page lengths). That turns a per-lookup
+    O(total text) ``json.dumps`` + SHA-256 over every page into an O(page count)
+    digest of integers and short labels.
+
+    When ``source_sha256`` is absent (a hand-built or deserialized document that
+    never went through extraction), there is no cheaper identity, so it falls
+    back to the full-content hash — the original behaviour.
+    """
+    if doc.source_sha256:
+        structural = [
+            (page.label, len(page.text)) for page in doc.pages
+        ]
+        material = (doc.source_sha256, len(doc.pages), structural)
+        return hashlib.sha256(
+            json.dumps(material, ensure_ascii=True, sort_keys=True).encode("ascii")
+        ).hexdigest()
+    # No source digest to lean on: hash the full content (the pre-existing path).
+    fingerprint = hashlib.sha256()
+    for page in doc.pages:
+        fingerprint.update(
+            json.dumps((page.label, page.text), ensure_ascii=True).encode("ascii")
+        )
+    return fingerprint.hexdigest()
+
+
 def paragraph_index(doc: ExtractedDocument, min_chars: int = 1) -> list[Paragraph]:
     """Split a document into scannable paragraphs, cached per document.
 
     Large record sets (1,000+ pages) are searched once per claim batch, so the
-    split/tokenize work is memoized instead of repeated for every query.
+    split/tokenize work is memoized instead of repeated for every query. The
+    cache key is cheap to rebuild on a hit (see :func:`_paragraph_fingerprint`)
+    so repeated lookups do not re-hash the full text of a large document.
     """
-    # Snapshot the inputs used by both hashing and extraction. Names and counts
-    # are not identity; labels, page boundaries and ordering affect citations.
-    pages = tuple((page.label, page.text) for page in doc.pages)
-    fingerprint = hashlib.sha256()
-    for page_input in pages:
-        fingerprint.update(json.dumps(page_input, ensure_ascii=True).encode("ascii"))
     split_limit = PARAGRAPH_MAX_CHARS
-    key = (fingerprint.hexdigest(), min_chars, split_limit)
+    fingerprint = _paragraph_fingerprint(doc)
+    key = (fingerprint, min_chars, split_limit)
     from . import pilot
     cache_allowed = not pilot.enabled()
     cached = _cache_get(key) if cache_allowed else None
     if cached is not None:
         return cached
+    pages = tuple((page.label, page.text) for page in doc.pages)
     paragraphs: list[Paragraph] = []
     for label, text in pages:
         for block in re.split(r"\n{2,}", text):
