@@ -270,7 +270,7 @@ synthetic test fixtures. Existing approvals without complete structured evidence
 now close admission and startup. Other release gates remain independently required.
 
 Pilot upload PUT uses the maintained `app.private_uploads` adapter, reviewed for
-Streamlit 1.63.0 and Starlette 1.6.0. It preserves XSRF, active-session, CORS and
+Streamlit 1.67.0 and Starlette 1.6.0. It preserves XSRF, active-session, CORS and
 body/file size checks plus the existing pre-body owner/consent/rate reservations.
 It permits one file, at most four non-file fields of 4 KiB each, and counts
 multi-items rather than collapsing duplicate field names. Every parser-allocated
