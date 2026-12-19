@@ -429,5 +429,6 @@ class LauncherTests(unittest.TestCase):
         self.assertEqual(remove.call_args.args[0][1:3], ['rm', '--force'])
         self.assertEqual(remove.call_args.kwargs['timeout'], 30)
 
+
 if __name__ == '__main__':
     unittest.main()
