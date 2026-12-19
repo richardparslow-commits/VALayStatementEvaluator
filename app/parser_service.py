@@ -135,7 +135,8 @@ class DockerParser:
                     subprocess.run([self.docker, "rm", "--force", name], env=self.env,
                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                                    # Auto-remove may have already removed an exited container.
-                                   timeout=10, check=False)
+                                   # Docker may wait 10 seconds for SIGKILL before its fallback.
+                                   timeout=30, check=False)
                 except subprocess.TimeoutExpired as exc:
                     raise ParserRefused("Parser container cleanup timed out.") from exc
             finally:

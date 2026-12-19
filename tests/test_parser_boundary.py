@@ -4,12 +4,17 @@ from __future__ import annotations
 import hashlib
 import io
 import os
+import shlex
+import shutil
 import socket
 import subprocess
+import sys
+import tempfile
 import time
 import struct
 import threading
 import unittest
+from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 from tests import hermetic  # noqa: F401
@@ -307,6 +312,22 @@ class LauncherTests(unittest.TestCase):
         self.assertEqual([line.split('==')[0] for line in lines if '==' in line], ['pypdf', 'python-dotenv'])
         self.assertTrue(all(line in full for line in lines))
 
+    def test_parser_image_modules_extract_without_application_code(self):
+        root = Path(__file__).resolve().parents[1]
+        dockerfile = (root / 'deploy/parser.Dockerfile').read_text()
+        copy = next(line for line in dockerfile.splitlines() if line.startswith('COPY app/'))
+        sources = shlex.split(copy)[1:-1]
+        with tempfile.TemporaryDirectory() as directory:
+            target = Path(directory) / 'app'
+            target.mkdir()
+            for source in sources:
+                shutil.copyfile(root / source, target / Path(source).name)
+            code = ("from app.documents import InProcessExtractor; "
+                    "docs, skipped = InProcessExtractor().extract('record.txt', b'Synthetic text'); "
+                    "assert not skipped and docs[0].full_text == 'Synthetic text'")
+            subprocess.run([sys.executable, '-c', code], cwd=directory,
+                           env={'PATH': os.defpath, 'PYTHONPATH': directory}, check=True, timeout=30)
+
     def test_pilot_mounts_keep_credentials_and_daemon_in_different_services(self):
         from pathlib import Path
         import yaml
@@ -406,6 +427,7 @@ class LauncherTests(unittest.TestCase):
                 patch('app.parser_service.subprocess.run') as remove, patch.object(runner, 'ready'), self.assertRaises(ValueError):
             runner.run(request(), DATA)
         self.assertEqual(remove.call_args.args[0][1:3], ['rm', '--force'])
+        self.assertEqual(remove.call_args.kwargs['timeout'], 30)
 
 
 if __name__ == '__main__':
