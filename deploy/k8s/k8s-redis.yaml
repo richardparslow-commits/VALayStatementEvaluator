@@ -40,6 +40,8 @@ spec:
       labels:
         app: va-lse-redis
     spec:
+      securityContext:
+        runAsNonRoot: true
       containers:
         - name: redis
           image: redis:8-alpine
