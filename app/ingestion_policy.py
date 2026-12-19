@@ -11,6 +11,7 @@ import re
 import stat
 import unicodedata
 import xml.etree.ElementTree as ET
+import defusedxml.ElementTree as DefusedET
 import zipfile
 from typing import Any, Callable, Iterable
 from urllib.parse import unquote, urlsplit
@@ -116,7 +117,7 @@ class _PassiveTreeBuilder(ET.TreeBuilder):
 
 def passive_xml(data: bytes) -> ET.Element:
     try:
-        return ET.fromstring(data, parser=ET.XMLParser(target=_PassiveTreeBuilder()))
+        return DefusedET.fromstring(data, parser=ET.XMLParser(target=_PassiveTreeBuilder()))
     except ET.ParseError as exc:
         raise IngestionRefused("DOCX contains malformed or unsupported XML.") from exc
 
