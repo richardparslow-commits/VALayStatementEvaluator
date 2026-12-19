@@ -392,6 +392,14 @@ class LauncherTests(unittest.TestCase):
                 patch('app.parser_service.subprocess.run') as remove, patch.object(runner, 'ready'), self.assertRaises(ValueError):
             runner.run(request(), DATA)
         self.assertEqual(remove.call_args.args[0][1:3], ['rm', '--force'])
+        self.assertEqual(remove.call_args.kwargs['timeout'], 30)
+
+    def test_cleanup_timeout_is_not_silenced(self):
+        runner = DockerParser(IMAGE, 'reviewed', engine=ENGINE)
+        with patch.object(runner, 'command', return_value=[os.sys.executable, '-c', 'import sys; sys.stdin.buffer.read()']), \
+                patch('app.parser_service.subprocess.run', side_effect=subprocess.TimeoutExpired('docker rm', 30)), \
+                patch.object(runner, 'ready'), self.assertRaises(subprocess.TimeoutExpired):
+            runner.run(request(), DATA)
 
 
 if __name__ == '__main__':

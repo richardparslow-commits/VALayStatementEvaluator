@@ -308,6 +308,9 @@ print(json.dumps({'count':len(children), 'bounded':len(children)<32}), flush=Tru
             self.probe("import sys; sys.stdin.buffer.read(); sys.stdout.buffer.write(b'x' * (34*1024**2)); sys.stdout.flush()")
         with patch('app.parser_service.DEADLINE', -8), self.assertRaises(wire.ParserRefused):
             self.probe("import sys,time; sys.stdin.buffer.read(); time.sleep(120)")
+        remaining = subprocess.run([self.runner.docker, 'ps', '-a', '--filter', 'name=va-parser-', '--format', '{{.Names}}'],
+                                   env=self.runner.env, capture_output=True, check=True, timeout=10)
+        self.assertEqual(remaining.stdout.strip(), b'')
         _documents(_unpack_reply(wire.decode(self.runner.run(self.request, self.data)), IMAGE), self.request, IMAGE)
 
     def test_private_launcher_image_and_channel_work_end_to_end(self):
