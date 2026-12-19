@@ -20,6 +20,7 @@ import unittest
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from unittest.mock import patch
 from urllib.parse import unquote_plus
 
 from tests import hermetic  # noqa: E402,F401  (hermetic test session; see tests/hermetic.py)
@@ -330,10 +331,14 @@ class TestS3DestinationLive(unittest.TestCase):
         keys = list(self.server.store.keys())  # type: ignore[attr-defined]
         self.assertEqual(len(keys), 1)
         self.assertIn("rotated-audit.log.1-", keys[0])
-        self.assertEqual(audit_backup.prune_cloud_retention(dest, retention_days=90), 0)
+        modified = self.server.clock_base.replace(microsecond=0) + timedelta(  # type: ignore[attr-defined]
+            seconds=self.server.mtimes[keys[0]]  # type: ignore[attr-defined]
+        )
+        with patch.object(audit_backup, "_utc_now", return_value=modified + timedelta(days=89)):
+            self.assertEqual(audit_backup.prune_cloud_retention(dest, retention_days=90), 0)
         self.assertEqual(len(self.server.store), 1)  # type: ignore[attr-defined]
-        self.server.mtimes[keys[0]] -= 91 * 86400  # type: ignore[attr-defined]
-        self.assertEqual(audit_backup.prune_cloud_retention(dest, retention_days=90), 1)
+        with patch.object(audit_backup, "_utc_now", return_value=modified + timedelta(days=91)):
+            self.assertEqual(audit_backup.prune_cloud_retention(dest, retention_days=90), 1)
         self.assertEqual(len(self.server.store), 0)  # type: ignore[attr-defined]
 
     def test_upload_failure_surfaces_instead_of_losing_the_watermark(self) -> None:

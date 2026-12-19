@@ -4,12 +4,17 @@ from __future__ import annotations
 import hashlib
 import io
 import os
+import shlex
+import shutil
 import socket
 import subprocess
+import sys
+import tempfile
 import time
 import struct
 import threading
 import unittest
+from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 from tests import hermetic  # noqa: F401
@@ -263,6 +268,41 @@ class LauncherTests(unittest.TestCase):
         finally:
             process.wait(timeout=5)
 
+    def test_removal_precedes_client_disconnect_on_deadline(self):
+        runner = DockerParser(IMAGE, 'reviewed', engine=ENGINE)
+        process = subprocess.Popen([os.sys.executable, '-c', 'import time; time.sleep(120)'],
+                                   stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0)
+        def remove(*args, **kwargs):
+            self.assertIsNone(process.poll())
+        try:
+            with patch('app.parser_service.subprocess.Popen', return_value=process), \
+                    patch('app.parser_service.subprocess.run', side_effect=remove) as removal, \
+                    patch('app.parser_service.DEADLINE', -10), patch.object(runner, 'ready'), \
+                    self.assertRaisesRegex(wire.ParserRefused, 'deadline'):
+                runner.run(request(), DATA)
+            self.assertEqual(removal.call_args.args[0][1:3], ['rm', '--force'])
+            self.assertIsNotNone(process.poll())
+        finally:
+            if process.poll() is None:
+                process.kill()
+                process.wait(timeout=5)
+
+    def test_removal_timeout_refuses_and_reaps_client(self):
+        runner = DockerParser(IMAGE, 'reviewed', engine=ENGINE)
+        process = subprocess.Popen([os.sys.executable, '-c', 'import time; time.sleep(120)'],
+                                   stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0)
+        try:
+            with patch('app.parser_service.subprocess.Popen', return_value=process), \
+                    patch('app.parser_service.subprocess.run', side_effect=subprocess.TimeoutExpired('docker', 10)), \
+                    patch('app.parser_service.DEADLINE', -10), patch.object(runner, 'ready'), \
+                    self.assertRaisesRegex(wire.ParserRefused, 'cleanup timed out'):
+                runner.run(request(), DATA)
+            self.assertIsNotNone(process.poll())
+        finally:
+            if process.poll() is None:
+                process.kill()
+                process.wait(timeout=5)
+
     def test_narrow_parser_dependency_hashes_match_application_lock(self):
         from pathlib import Path
         root = Path(__file__).resolve().parents[1]
@@ -271,6 +311,22 @@ class LauncherTests(unittest.TestCase):
         lines = [line for line in narrow.splitlines() if line and not line.startswith('#')]
         self.assertEqual([line.split('==')[0] for line in lines if '==' in line], ['pypdf', 'python-dotenv'])
         self.assertTrue(all(line in full for line in lines))
+
+    def test_parser_image_modules_extract_without_application_code(self):
+        root = Path(__file__).resolve().parents[1]
+        dockerfile = (root / 'deploy/parser.Dockerfile').read_text()
+        copy = next(line for line in dockerfile.splitlines() if line.startswith('COPY app/'))
+        sources = shlex.split(copy)[1:-1]
+        with tempfile.TemporaryDirectory() as directory:
+            target = Path(directory) / 'app'
+            target.mkdir()
+            for source in sources:
+                shutil.copyfile(root / source, target / Path(source).name)
+            code = ("from app.documents import InProcessExtractor; "
+                    "docs, skipped = InProcessExtractor().extract('record.txt', b'Synthetic text'); "
+                    "assert not skipped and docs[0].full_text == 'Synthetic text'")
+            subprocess.run([sys.executable, '-c', code], cwd=directory,
+                           env={'PATH': os.defpath, 'PYTHONPATH': directory}, check=True, timeout=30)
 
     def test_pilot_mounts_keep_credentials_and_daemon_in_different_services(self):
         from pathlib import Path
@@ -371,6 +427,7 @@ class LauncherTests(unittest.TestCase):
                 patch('app.parser_service.subprocess.run') as remove, patch.object(runner, 'ready'), self.assertRaises(ValueError):
             runner.run(request(), DATA)
         self.assertEqual(remove.call_args.args[0][1:3], ['rm', '--force'])
+        self.assertEqual(remove.call_args.kwargs['timeout'], 30)
 
 
 if __name__ == '__main__':
