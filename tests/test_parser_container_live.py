@@ -180,7 +180,7 @@ class ParserContainerTests(unittest.TestCase):
 
     def test_packaged_parser_enforces_passive_formats_with_no_mode_environment(self):
         from tests.ingestion_fixtures import docx_parts, package
-        from pypdf import PdfWriter
+        from pypdf import PdfWriter, actions
 
         def parse(label, data):
             req = {**self.request, 'label': label, 'size': len(data), 'sha256': hashlib.sha256(data).hexdigest()}
@@ -194,7 +194,7 @@ class ParserContainerTests(unittest.TestCase):
                 self.assertFalse(skipped)
         output = io.BytesIO()
         writer = PdfWriter(); writer.add_blank_page(width=100, height=100)
-        writer.add_js('app.alert("synthetic");'); writer.write(output)
+        writer.add_open_action(actions.JavaScript('app.alert("synthetic");')); writer.write(output)
         parts = docx_parts()
         parts['customXml/item1.xml'] = b'<!DOCTYPE x [<!ENTITY e "synthetic">]><x>&e;</x>'
         for label, data in (('renamed.txt', b'\x89PNG\r\n\x1a\nSynthetic binary'),
