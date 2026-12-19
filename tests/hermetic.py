@@ -254,7 +254,7 @@ def sensitive_option_env_names() -> frozenset[str]:
 
     Derived from Streamlit's option table rather than written out, because the
     two names below are the *only* route by which a variable can change a config
-    option in this version. Measured on Streamlit 1.63.0: ``env_var`` is read in
+    option in this version. Measured on Streamlit 1.67.0: ``env_var`` is read in
     exactly one place — ``_update_config_with_sensitive_env_var``, which skips
     every option not marked ``sensitive`` — so of 343 options, exactly two
     (``server.cookieSecret``, ``mapbox.token``) consult the environment. The

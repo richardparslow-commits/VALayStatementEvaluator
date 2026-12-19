@@ -12,7 +12,7 @@ Two earlier derivations failed in the field, both times refusing the
 
 1. Launch argv — on the belief (never checked on the right code path) that
    Streamlit's ScriptRunner passes the launch argv through. Measured
-   2026-09-21 on Streamlit 1.63.0: the script thread sees
+   2026-09-21 on Streamlit 1.67.0: the script thread sees
    ``sys.argv == [script_path]``, so a flag-derived address is always
    ``None``.
 2. All listen sockets — the process's full socket table includes the health

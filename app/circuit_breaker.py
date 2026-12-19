@@ -9,13 +9,15 @@ Stdlib-only implementation that mirrors the behaviour the spec asks for
   OPEN every call fails fast (``CircuitBreakerOpenError``) in <2 s without
   touching the network — this stops 100 concurrent users from hammering a
   degraded endpoint. After ``VA_LSE_CB_RECOVERY_SECONDS`` (default 60 s) the
-  breaker moves to HALF_OPEN and admits calls again; the first reported
+  breaker moves to HALF_OPEN and admits a single trial probe; that probe's
   verdict ends the trial — a success closes it, a failure re-opens it for
-  another full window. HALF_OPEN deliberately admits *every* caller instead
-  of metering a single probe slot: a slot whose holder never reports back (a
-  cancelled or crashed call) would wedge the breaker shut for the life of the
-  process, and the recovery burst is already bounded by the concurrency
-  limiter and rate gate below. All state changes log at WARNING.
+  another full window. While the probe is in flight (within a lease of one
+  ``recovery_timeout``) concurrent callers fail fast like an OPEN breaker, so a
+  recovering endpoint never sees a full concurrency burst from the trial. The
+  lease is the anti-wedge guarantee: if the probe's holder never reports back
+  (a cancelled or crashed call), a fresh probe is admitted once the lease
+  expires, instead of the breaker wedging shut for the life of the process.
+  All state changes log at WARNING.
 
 * **Concurrency limiter** — global semaphore with an in-memory queue.
   ``VA_LSE_MAX_CONCURRENT_LLM_CALLS`` (default 20) caps the number of LLM
@@ -116,6 +118,12 @@ class CircuitBreaker:
         self._failure_count: int = 0
         self._opened_at: float | None = None
         self._unhealthy_since: float | None = None
+        # Monotonic timestamp when the single HALF_OPEN recovery probe started,
+        # or None when HALF_OPEN is undecided (no probe admitted yet) or the
+        # trial has been resolved. The lease window (one ``recovery_timeout``)
+        # bounds it: a probe that never reports back expires and lets a fresh
+        # one through rather than wedging recovery shut.
+        self._half_open_probe_started_at: float | None = None
         # Why the most recent counted failure happened, and whether retrying it
         # could ever help. The breaker raises its own message while OPEN, and
         # without these it can only say "the endpoint is unavailable" — a guess
@@ -201,15 +209,25 @@ class CircuitBreaker:
     def allow_request(self) -> bool:
         """Return True if a call may proceed, False if it must fail fast.
 
-        Handles the OPEN -> HALF_OPEN time-based transition. HALF_OPEN admits
-        every caller — there is no single-probe slot to leak (see the module
-        docstring); the first ``record_success``/``record_failure`` ends the
-        trial.
+        Handles the OPEN -> HALF_OPEN time-based transition and the single-probe
+        HALF_OPEN trial. HALF_OPEN admits one probe at a time: while that probe
+        is in flight (within a ``recovery_timeout`` lease) additional callers
+        are refused, so a recovering endpoint never receives a full concurrency
+        burst from the trial. If the probe's holder never reports back, the
+        lease expires and a fresh probe is admitted — the anti-wedge guarantee
+        a metered slot could otherwise lose (ISSUE-013, ISSUE-021).
         """
         with self._lock:
             if self._state == "CLOSED":
                 return True
             if self._state == "HALF_OPEN":
+                if self._half_open_probe_started_at is None:
+                    self._half_open_probe_started_at = time.monotonic()
+                    return True
+                if time.monotonic() - self._half_open_probe_started_at < self.recovery_timeout:
+                    return False  # a probe is in flight — fail fast, don't burst
+                # Lease expired without a verdict: admit a fresh probe.
+                self._half_open_probe_started_at = time.monotonic()
                 return True
             assert self._state == "OPEN"
             if self._opened_at is None:
@@ -217,8 +235,43 @@ class CircuitBreaker:
             elapsed = time.monotonic() - self._opened_at
             if elapsed >= self.recovery_timeout:
                 self._transition("HALF_OPEN", reason=f"recovery timeout {self.recovery_timeout}s elapsed")
+                self._half_open_probe_started_at = time.monotonic()
                 return True
             return False
+
+    def should_try_probe(self) -> bool:
+        """Read-only: whether the next call may serve as the recovery probe.
+
+        Used by failover routing, which must decide whether to include the primary
+        *without* consuming the single-probe slot (the call that actually proceeds
+        admits the probe via ``check_or_raise``). True when the breaker is OPEN
+        and its recovery window has elapsed, or HALF_OPEN with no probe in flight
+        (or an expired lease).
+        """
+        with self._lock:
+            if self._state == "OPEN":
+                if self._opened_at is None:
+                    return False
+                return time.monotonic() - self._opened_at >= self.recovery_timeout
+            if self._state == "HALF_OPEN":
+                if self._half_open_probe_started_at is None:
+                    return True
+                return time.monotonic() - self._half_open_probe_started_at >= self.recovery_timeout
+            return False
+
+    def recheck_after_wait(self) -> None:
+        """Post-queue re-check: only a genuine OPEN fails fast here.
+
+        A call that already passed :meth:`check_or_raise` before queuing for a
+        concurrency slot *is* the HALF_OPEN recovery probe if the breaker is
+        probing, so its own re-check must not refuse it (or the probe never
+        fires). The risk this gate guards is the breaker moving to OPEN while
+        the caller waited; in HALF_OPEN or CLOSED it is a no-op.
+        """
+        with self._lock:
+            state = self._state
+        if state == "OPEN":
+            self.check_or_raise()
 
     def record_success(self) -> None:
         with self._lock:
@@ -229,6 +282,10 @@ class CircuitBreaker:
             self._last_failure_reason = ""
             self._last_failure_retriable = True
             if self._state == "HALF_OPEN":
+                # The single probe's verdict is in: release the slot, close, and
+                # only now clear `_unhealthy_since` (via the CLOSED transition) —
+                # a failed probe must not have cleared it earlier.
+                self._half_open_probe_started_at = None
                 self._failure_count = 0
                 self._opened_at = None
                 self._transition("CLOSED", reason="probe succeeded")
@@ -236,6 +293,7 @@ class CircuitBreaker:
                 if self._failure_count != 0:
                     self._failure_count = 0
             else:  # OPEN — should not happen (calls are blocked), but handle
+                self._half_open_probe_started_at = None
                 self._failure_count = 0
                 self._opened_at = None
                 self._transition("CLOSED", reason="success while open (unexpected)")
@@ -254,6 +312,10 @@ class CircuitBreaker:
                 self._last_failure_reason = "Service request failed" if pilot.enabled() else reason.strip()[:MAX_FAILURE_REASON_CHARS]
                 self._last_failure_retriable = retriable
             if self._state == "HALF_OPEN":
+                # The single probe's verdict is in: release the slot and re-open
+                # for a full window. `_unhealthy_since` stays set (a failed probe
+                # is not a recovery), so the failover clock keeps running.
+                self._half_open_probe_started_at = None
                 self._opened_at = time.monotonic()
                 self._transition(
                     "OPEN",
@@ -279,14 +341,18 @@ class CircuitBreaker:
     # ---------------------------------------------------------------- helpers
 
     def check_or_raise(self) -> None:
-        """Fail fast with CircuitBreakerOpenError if the breaker is OPEN."""
+        """Fail fast with CircuitBreakerOpenError if the breaker is OPEN, or if a
+        single HALF_OPEN recovery probe is already in flight (ISSUE-013)."""
         if not self.allow_request():
-            remaining = 0.0
             with self._lock:
-                if self._opened_at is not None:
-                    remaining = max(0.0, self.recovery_timeout - (time.monotonic() - self._opened_at))
+                state = self._state
+                opened_at = self._opened_at
                 reason = self._last_failure_reason
                 retriable = self._last_failure_retriable
+                probe_in_flight = state == "HALF_OPEN"
+            remaining = 0.0
+            if opened_at is not None:
+                remaining = max(0.0, self.recovery_timeout - (time.monotonic() - opened_at))
             # The reason is named, not guessed. "endpoint temporarily unavailable"
             # was wrong for every failure that never reached the endpoint (a
             # rejected key, a model id this account cannot use): those fail fast
@@ -305,11 +371,19 @@ class CircuitBreaker:
                     f" The breaker probes again in {self.recovery_timeout:.0f}s and closes itself "
                     "if the endpoint has recovered."
                 )
-            raise CircuitBreakerOpenError(
-                f"Circuit breaker '{self.name}' is OPEN — {self.failure_threshold} consecutive "
-                f"LLM calls failed, so calls to this endpoint fail fast (no network) for another "
-                f"{remaining:.0f}s.{detail}{diagnosis}"
-            )
+            if probe_in_flight:
+                headline = (
+                    f"Circuit breaker '{self.name}' is HALF_OPEN and a single recovery probe is "
+                    "already in flight, so this concurrent call fails fast (no network). "
+                    "The probe's verdict re-opens or closes the breaker."
+                )
+            else:
+                headline = (
+                    f"Circuit breaker '{self.name}' is OPEN — {self.failure_threshold} consecutive "
+                    f"LLM calls failed, so calls to this endpoint fail fast (no network) for another "
+                    f"{remaining:.0f}s."
+                )
+            raise CircuitBreakerOpenError(f"{headline}{detail}{diagnosis}")
 
     def reset(self) -> None:
         """Force back to CLOSED (used in tests)."""
@@ -318,6 +392,7 @@ class CircuitBreaker:
             self._failure_count = 0
             self._opened_at = None
             self._unhealthy_since = None
+            self._half_open_probe_started_at = None
             self._last_failure_reason = ""
             self._last_failure_retriable = True
 

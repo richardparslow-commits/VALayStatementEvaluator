@@ -251,7 +251,7 @@ def validate_configuration() -> dict[str, Any]:
         from .text_exports import STORE, ExportUnavailable, policy_binding
         try:
             policy_binding(approval)
-            if not STORE.active or version("streamlit") != "1.63.0":
+            if not STORE.active or version("streamlit") != "1.67.0":
                 raise ExportUnavailable("The private export service is unavailable.")
         except ExportUnavailable as exc:
             raise PilotBlocked("Reviewed TXT downloads require the accepted root-origin service and pinned runtime.") from exc

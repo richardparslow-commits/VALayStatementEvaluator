@@ -48,9 +48,9 @@ is used. Opaque URLs still must not be logged or shared as acceptance evidence.
 ## Required operator configuration and evidence
 
 Use the single-process controlled launcher `python -m app.pilot_server`, the
-locked Streamlit **1.63.0**, the reviewed root HTTPS origin and its private
+locked Streamlit **1.67.0**, the reviewed root HTTPS origin and its private
 ingress. `server.baseUrlPath` must be empty. The custom route uses the supported
-[Streamlit st.App API](https://docs.streamlit.io/1.63.0/develop/api-reference/server/st.app).
+[Streamlit st.App API](https://docs.streamlit.io/1.67.0/develop/api-reference/server/st.app).
 Its bounded cookie adapter is intentionally pinned to this version; changing
 Streamlit requires protocol review, route tests and new exact-release acceptance.
 The [Streamlit authentication guidance](https://docs.streamlit.io/develop/concepts/connections/authentication)

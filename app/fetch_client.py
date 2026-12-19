@@ -21,6 +21,7 @@ class HttpResponseLike(Protocol):  # minimal surface used by _read_limited_respo
     reason: str
 
 from . import config
+from . import ingestion_policy as policy
 from .config import Settings
 from .documents import (
     ExtractionError,
@@ -44,6 +45,45 @@ READ_CHUNK_BYTES = 64 * 1024
 
 class FetchSandboxError(RuntimeError):
     """Raised when Fetch Sandbox data cannot be imported."""
+
+
+def _unsafe_name_error(label: str) -> FetchSandboxError:
+    """Refusal for a name that cannot be used as a citation label.
+
+    The preview is what a *label* is allowed to look like — ``repr`` bounds it to
+    120 characters and escapes whatever made it unsafe — so the operator can find
+    the record to fix upstream without the malformed string reaching a page
+    marker, a log line, or a ``[filename — page N]`` citation.
+    """
+    return FetchSandboxError(
+        "Fetch Sandbox returned an unsafe or ambiguous document name "
+        f"{label[:120]!r}; it cannot be used as a citation label."
+    )
+
+
+def _validated_label(label: str) -> str:
+    """Route a Fetch-constructed label through the ingest policy (ISSUE-001).
+
+    Every name invented here becomes a ``DocumentPage`` filename, and a
+    ``DocumentPage`` filename is what ``documents.page_marker()`` puts inside the
+    text as ``[filename — page N]``. That marker is parsed back out by
+    ``documents._PAGE_MARKER_RE`` to decide which page a fact came from, and its
+    file part is ``[^\\[\\]]+?`` — so a name carrying a ``[``, a ``]``, a ``:``, a
+    backslash or a ``..`` segment does not merely look wrong, it silently stops
+    every citation in the run from resolving.
+
+    The upload path gets this for free (``documents.extract_document`` validates
+    before anything is built). The Fetch path used to invent names from provider
+    JSON and ``Content-Disposition`` headers and pass them straight through, so
+    the same rules are applied here instead: a name the ingest policy would refuse
+    is refused now, at the moment it is constructed, rather than corrupting the
+    citation layer later.
+    """
+    try:
+        policy.validate_label(label)
+    except policy.IngestionRefused as exc:
+        raise _unsafe_name_error(label) from exc
+    return label
 
 
 class FetchClient:
@@ -151,7 +191,10 @@ class FetchClient:
                 f"Fetch Sandbox document #{index} must be a JSON object, string URL, or text payload."
             )
 
-        name = self._first_string(item, NAME_KEYS) or f"fetch_record_{index}"
+        # Checked the moment it exists: this name is reused in the refusal
+        # messages below and becomes the citation label for every page the item
+        # produces.
+        name = _validated_label(self._first_string(item, NAME_KEYS) or f"fetch_record_{index}")
         content_type = (self._first_string(item, TYPE_KEYS) or "").lower()
 
         for key in BASE64_KEYS:
@@ -194,7 +237,10 @@ class FetchClient:
     def _document_from_bytes(
         self, filename: str, data: bytes, content_type: str = ""
     ) -> ExtractedDocument:
-        resolved_name = self._resolved_filename(filename, content_type, data)
+        # The one name this method hands to an extractor, checked once here so no
+        # branch below can bypass it. ``extract_document`` validates too; the
+        # ``.json`` and fallback branches did not, which is what ISSUE-001 was.
+        resolved_name = _validated_label(self._resolved_filename(filename, content_type, data))
         lower = resolved_name.lower()
         if lower.endswith(".json"):
             try:
@@ -208,10 +254,10 @@ class FetchClient:
             except ExtractionError as exc:
                 raise FetchSandboxError(str(exc)) from exc
         try:
-            return document_from_text(f"{filename}.txt", data.decode("utf-8", errors="replace"))
+            return document_from_text(resolved_name, data.decode("utf-8", errors="replace"))
         except ExtractionError as exc:
             raise FetchSandboxError(
-                f"{filename}: unsupported Fetch Sandbox document format."
+                f"{resolved_name}: unsupported Fetch Sandbox document format."
             ) from exc
 
     def _structured_payload_document(
@@ -223,30 +269,36 @@ class FetchClient:
         )
 
     def _resolved_filename(self, filename: str, content_type: str, data: bytes) -> str:
+        """Give a downloaded document the name it will be cited under.
+
+        Every return here is checked: the magic-byte and content-type branches
+        *append* to a provider-supplied name, so an unsafe prefix survives the
+        append and would otherwise reach a page marker as ``[..[evil].pdf — page 1]``.
+        """
         lower = filename.lower()
         if lower.endswith((".txt", ".md", ".pdf", ".docx", ".json")):
-            return filename
+            return _validated_label(filename)
         if data.startswith(b"%PDF"):
-            return f"{filename}.pdf"
+            return _validated_label(f"{filename}.pdf")
         if "wordprocessingml.document" in content_type:
-            return f"{filename}.docx"
+            return _validated_label(f"{filename}.docx")
         if "markdown" in content_type:
-            return f"{filename}.md"
+            return _validated_label(f"{filename}.md")
         if "json" in content_type:
             return self._json_filename(filename)
-        return f"{filename}.txt"
+        return _validated_label(f"{filename}.txt")
 
     def _text_filename(self, name: str, content_type: str) -> str:
         lower = name.lower()
         if lower.endswith((".txt", ".md")):
-            return name
+            return _validated_label(name)
         if "markdown" in content_type:
-            return f"{name}.md"
-        return f"{name}.txt"
+            return _validated_label(f"{name}.md")
+        return _validated_label(f"{name}.txt")
 
     @staticmethod
     def _json_filename(name: str) -> str:
-        return name if name.lower().endswith(".json") else f"{name}.json"
+        return _validated_label(name if name.lower().endswith(".json") else f"{name}.json")
 
     @staticmethod
     def _json_text(value: JsonValue | Any) -> str:  # structured slots may carry arbitrary JSON
@@ -269,10 +321,21 @@ class FetchClient:
 
     @staticmethod
     def _filename_from_headers(disposition: str) -> str:
+        """Read the filename a download claims, or "" when it claims none.
+
+        A header is provider-controlled in exactly the way the JSON body is, and
+        this was the route by which a path-traversal or marker-bearing name entered
+        the citation layer. An empty ``filename=`` still means "no name" — the
+        caller falls back to the item's own — but a claimed name is held to the
+        ingest policy before it is used.
+        """
         for token in disposition.split(";"):
             token = token.strip()
             if token.startswith("filename="):
-                return token.split("=", 1)[1].strip().strip('"')
+                declared = token.split("=", 1)[1].strip().strip('"')
+                if not declared:
+                    continue
+                return _validated_label(declared)
         return ""
 
     def _validated_url(self, url: str) -> str:

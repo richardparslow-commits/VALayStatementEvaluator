@@ -38,7 +38,7 @@ class OwnedMultipartParser(MultiPartParser):
 
 def verify_runtime() -> None:
     check_cleanup()
-    if version("streamlit") != "1.63.0" or version("starlette") != "1.6.0":
+    if version("streamlit") != "1.67.0" or version("starlette") != "1.6.0":
         raise pilot.PilotBlocked("Private uploads require the reviewed runtime releases.")
 
 

@@ -63,10 +63,10 @@ A Streamlit application that performs **exhaustive medical-record review** to:
 
 ## Legal foundation baked into the tool
 
-- Competent lay evidence: 38 C.F.R. § 3.159(a)(2); *Jandreau v. Nicholson*, 492 F.3d 1372 (Fed. Cir. 2007)
+- Competent lay evidence: 38 C.F.R. § 3.159(a)(2); *Jandreau v. Nicholson*, 492 F.3d 1372 (Fed. Cir. 2007); *Barr v. Nicholson*, 21 Vet. App. 303 (2007)
 - Benefit of the doubt: 38 U.S.C. § 5107(b); *Gilbert v. Derwinski*
 - Combat presumption & duty to consider all lay evidence: 38 U.S.C. § 1154(a); *Buchanan v. Nicholson*, 451 F.3d 1331
-- Absence from records ≠ negative evidence: *Barr v. Nicholson*; *Buczynski v. Shinseki*
+- Absence from records ≠ negative evidence: *Buczynski v. Shinseki*; *Horn v. Shinseki*; *Buchanan v. Nicholson*
 - Nexus lay competence limits: *Layno v. Brown*; *Kahana v. Shinseki*; *Davidson v. Shinseki*
 
 Key design rule: a claim absent from the records is reported as **NOT FOUND**, never as
@@ -448,6 +448,15 @@ Every run shows a live usage line in the progress caption and, after completion,
 (record digest/merge/summary, claims, verification, rubric, topic audit, revision — or grounding/
 draft/review on the Draft tab). Token counts are estimates based on prompt length and model
 output, using the provider's reported usage when the endpoint supplies it.
+
+Model answers explicitly marked unfinished are rejected even when they contain readable
+text or valid JSON. This applies to Chat Completions finish reasons and Responses run/output
+statuses. Output-limit and restriction failures do not automatically increase the output
+budget, re-ask, or switch endpoints; provider interruptions without a known limit keep the
+existing bounded retry policy. Usage includes rejected responses when a response was received.
+A rejected initial draft stops drafting; a rejected optional self-review keeps the original
+draft and reports that review was skipped. Compatible gateways that omit completion metadata
+remain supported, so an unreported cutoff cannot be detected by these checks.
 
 Because providers don't publish a fixed credits-per-1M-token rate (QwenCloud Token Plan's
 changes; Perplexity bills per token in USD), you can provide one two ways:

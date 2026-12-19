@@ -97,6 +97,14 @@ DEFAULT_PARTS_PER_BATCH = 13  # 91 parts -> 7 batches (13 each, ~260 pages)
 DEFAULT_BATCH_TIMEOUT_S = 1740
 DEFAULT_FINAL_TIMEOUT_S = 1500  # merge + summarize + grounding + draft + review
 
+# Observations cap for the BATCH path. Unlike the interactive UI (which refuses
+# observations over DRAFT_INTERNAL_MAX_CHARS), the batch tool is for input too
+# large for one run: it accepts a larger payload and truncates to the prompt
+# budget with `_truncate_for_prompt`, reporting the cut in `truncation_warning`.
+# Generous but bounded — a few MB of clinical text is beyond a full C-file while
+# still refusing an absurd payload.
+MAX_BATCH_OBSERVATIONS_CHARS = 5_000_000
+
 
 @dataclass
 class BatchConfig:
@@ -507,7 +515,8 @@ def digest_group(llm: Any, cfg: BatchConfig, group_label: str,
 
     from app.request_validation import validate_draft_request, validate_records
     validate_draft_request(observations=cfg.observations, condition=cfg.condition,
-                           claim_type=cfg.claim_type, witness=cfg.witness, validate_record_set=False)
+                           claim_type=cfg.claim_type, witness=cfg.witness, validate_record_set=False,
+                           observations_limit=MAX_BATCH_OBSERVATIONS_CHARS)
 
     # Guard against empty file list to prevent infinite recursion in bisection.
     # This should never happen in practice (batch_files() never produces empty
@@ -715,7 +724,8 @@ def final_phase(llm: Any, cfg: BatchConfig, batch_states: dict[str, dict]) -> di
 
     from app.request_validation import validate_draft_request, validate_records
     validate_draft_request(observations=cfg.observations, condition=cfg.condition,
-                           claim_type=cfg.claim_type, witness=cfg.witness, validate_record_set=False)
+                           claim_type=cfg.claim_type, witness=cfg.witness, validate_record_set=False,
+                           observations_limit=MAX_BATCH_OBSERVATIONS_CHARS)
 
     def work() -> dict:
         parts = [digest_from_state(s) for s in batch_states.values() if "facts" in s]
@@ -813,6 +823,17 @@ def final_phase(llm: Any, cfg: BatchConfig, batch_states: dict[str, dict]) -> di
         log("combined: summary done")
 
         obs_for_prompt, removed = _truncate_for_prompt(cfg.observations, DRAFT_INTERNAL_MAX_CHARS)
+        # Surface the truncation instead of dropping `removed` silently: the
+        # banner rides `truncation_warning` into grounding_markdown and the saved
+        # result, so an operator can see that the end of the observations was cut.
+        truncation_warning = ""
+        if removed:
+            truncation_warning = (
+                f"{removed:,} characters of the witness observations were truncated to fit the "
+                f"{DRAFT_INTERNAL_MAX_CHARS:,}-character prompt budget. Details at the end of "
+                "the observations may be missed — review the full input before relying on "
+                "this statement."
+            )
         if removed or len(cfg.observations) > MAX_OBSERVATIONS_CHARS:
             log(f"WARNING: observations are {len(cfg.observations):,} chars — "
                 f"{removed:,} truncated for prompts; details at the end may be missed")
@@ -953,6 +974,11 @@ def final_phase(llm: Any, cfg: BatchConfig, batch_states: dict[str, dict]) -> di
         factual_result = DraftResult(draft=final, digest=combined, evidence_source=_pages_to_source(source_docs),
                                      factual_inputs=retained_inputs(cfg.observations,
                                                      {**cfg.witness, "Claimed condition": cfg.condition, "Claim type": cfg.claim_type}, source_docs))
+        # Mirror the interactive draft's truncation audit fields so the saved
+        # result (and any UI that reads them) reports exactly what was cut.
+        factual_result.input_chars = len(cfg.observations)
+        factual_result.truncated_chars = removed
+        factual_result.truncation_warning = truncation_warning
         attach_review(factual_result, final)
         return {
             "statement": final,
@@ -962,7 +988,8 @@ def final_phase(llm: Any, cfg: BatchConfig, batch_states: dict[str, dict]) -> di
             "factual_digest": digest_to_json(combined),
             "factual_evidence_source": factual_result.evidence_source,
             "grounding_markdown": coverage_notice + grounding_markdown(
-                DraftResult(grounding=grounding, grounding_policy=GROUNDING_SOURCE_POLICY)
+                DraftResult(grounding=grounding, grounding_policy=GROUNDING_SOURCE_POLICY,
+                            truncation_warning=truncation_warning)
             ) if isinstance(grounding, dict) else "",
             "grounding_raw": grounding if isinstance(grounding, dict) else {},
             "grounding_policy": GROUNDING_SOURCE_POLICY,
@@ -971,6 +998,9 @@ def final_phase(llm: Any, cfg: BatchConfig, batch_states: dict[str, dict]) -> di
             "facts_total": len(combined.facts),
             "facts_pre_merge": len(deduped),
             "summary": combined.summary,
+            "input_chars": len(cfg.observations),
+            "truncated_chars": removed,
+            "truncation_warning": truncation_warning,
         }
 
     return run_with_timeout(work, timeout_seconds=cfg.final_timeout_s)

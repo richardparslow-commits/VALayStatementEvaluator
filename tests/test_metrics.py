@@ -24,6 +24,7 @@ from unittest.mock import MagicMock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from tests import hermetic  # noqa: E402,F401  (hermetic test session; see tests/hermetic.py)
+from tests.health_fixtures import free_port  # noqa: E402,F401
 
 from app import (  # noqa: E402
     circuit_breaker,
@@ -265,7 +266,7 @@ class TestNoSideEffects(unittest.TestCase):
 def _serve():
     """Start the health sidecar on an ephemeral port (caller must stop it)."""
     health.stop_health_server()
-    server = health.start_health_server(port=0, host="127.0.0.1")
+    server = health.start_health_server(port=free_port(), host="127.0.0.1")
     assert server is not None, "health server failed to bind"
     time.sleep(0.15)
     return server.server_address[1]

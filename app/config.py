@@ -537,7 +537,9 @@ def _flag_env(name: str, default: bool = False) -> bool:
 # Sidecar health server (liveness + readiness + metrics) for container
 # orchestration. Exposes GET /health (liveness), GET /ready (readiness) and
 # GET /metrics (Prometheus) on this port on 0.0.0.0. Override with
-# VA_LSE_HEALTH_PORT; disabled when set to 0.
+# VA_LSE_HEALTH_PORT; disabled when set to 0 — that is enforced by
+# app.health.start_health_server itself, so every caller honours it, not just
+# run_app.py, and no socket is bound at all.
 HEALTH_PORT = _int_env("VA_LSE_HEALTH_PORT", 8001)
 
 # Window for va_lse_session_count (app/metrics.py). Streamlit re-runs the script
@@ -639,9 +641,14 @@ PARAGRAPH_MAX_CHARS = _positive_int_env("VA_LSE_PARAGRAPH_MAX_CHARS", 1500)
 # under layout mode, while the default reader interleaves the columns.
 PDF_LAYOUT_EXTRACTION = _bool_env("VA_LSE_PDF_LAYOUT_EXTRACTION", True)
 
-# Running header/footer stripping: a line repeated on more than this fraction of
-# pages is boilerplate, and only in documents with at least this many pages
-# (below that, repetition is normal and stripping would delete real content).
+# Running header/footer stripping is intentionally DISABLED for evidence
+# preservation: source pages and clinical statements must remain immutable, and
+# repetition alone cannot identify boilerplate (a line that repeats on every page
+# is often content — a date stamp, a clinician signature, a clinical note — and
+# dropping it deletes evidence). `strip_running_headers` in app/documents.py is a
+# deliberate pass-through. The two knobs below are DEPRECATED NO-OPs, kept only
+# for configuration-file compatibility: reading them no longer affects any
+# extraction path, and the docs/tests treat stripping as off by design.
 RUNNING_LINE_RATIO = _float_env("VA_LSE_RUNNING_LINE_RATIO", 0.6) or 0.6
 RUNNING_LINE_MIN_PAGES = _positive_int_env("VA_LSE_RUNNING_LINE_MIN_PAGES", 3)
 
@@ -725,8 +732,12 @@ LLM_ENDPOINT_SCHEMA = _setting("VA_LSE_LLM_ENDPOINT_SCHEMA")
 # instead of the fixed exponential ladder. This cap bounds a single honored
 # wait, so a misbehaving header (or a provider asking for minutes) cannot
 # stall a worker past the point where the next attempt is still useful; the
-# pipeline's own remaining-time budget caps it a second time. 0 turns
-# honoring off entirely (ladder only).
+# pipeline's own remaining-time budget caps it a second time.
+#
+# Clamping (VA_LSE_LLM_RETRY_AFTER_MAX_SECONDS): a literal 0 disables honoring
+# entirely (the fixed ladder is used); a positive value caps each honored wait
+# at that many seconds; a negative value is a typo, not a mode — it falls back
+# to the 60.0 s default rather than being treated as "off" or "unlimited".
 _retry_after_raw = _float_env("VA_LSE_LLM_RETRY_AFTER_MAX_SECONDS", 60.0)
 LLM_RETRY_AFTER_MAX_SECONDS = 60.0 if _retry_after_raw is None or _retry_after_raw < 0 else _retry_after_raw
 del _retry_after_raw
@@ -913,7 +924,18 @@ JOB_QUEUE_POLL_SECONDS = float(os.getenv("VA_LSE_JOB_QUEUE_POLL_SECONDS", "1.0")
 JOB_QUEUE_UI_POLL_SECONDS = float(os.getenv("VA_LSE_JOB_QUEUE_UI_POLL_SECONDS", "2.5"))
 # Ceiling on the serialized job payload (statement/observations + extracted
 # record text). Extraction happens on the web pod, so this is the size of the
-# text the worker receives, not the size of the uploaded PDFs.
+# text the worker receives, not the size of the uploaded PDFs. It is the
+# enforced upper bound: a payload over it is rejected on submit
+# (app/job_payload.py) and on claim (app/worker.py, app/job_queue.py).
+#
+# Bounds: a non-positive or invalid value falls back to the 32 MiB default
+# (`_positive_int_env`). There is no upper clamp on purpose — the operator can
+# raise it — but the practical ceiling is the queue transport the deployment
+# uses (Redis value-size, HTTP body limits) and the web pod's own memory, so a
+# value raised beyond what the transport accepts surfaces as a transport error,
+# not a config error. Documents over ``JOB_QUEUE_INLINE_MAX_BYTES`` already go
+# to the blob store with only a reference in the payload (see below), so this
+# knob sizes the inline portion rather than the whole record set.
 JOB_QUEUE_MAX_PAYLOAD_BYTES = _positive_int_env(
     "VA_LSE_JOB_QUEUE_MAX_PAYLOAD_BYTES", 32 * 1024 * 1024
 )

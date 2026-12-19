@@ -9,7 +9,7 @@ Use invented records for every exercise below and retain only non-secret results
 
 Start the controlled pilot through `python -m app.pilot_server`, which runs
 `app/pilot_asgi.py`. The reviewed signed-cookie/upload adapter requires the locked
-Streamlit **1.63.0** and a root HTTPS deployment URL. Other versions fail startup;
+Streamlit **1.67.0** and a root HTTPS deployment URL. Other versions fail startup;
 prefixed upload paths are refused. Screen admission refuses a runtime that has
 not served HTTP through the upload middleware. A plain Streamlit launch cannot
 open the pilot uploader.

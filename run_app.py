@@ -19,6 +19,14 @@ import os
 
 
 def _maybe_start_health_server() -> None:
+    """Start the probe sidecar unless the operator turned it off.
+
+    The ``raw == "0"`` check is kept as the cheap answer — it avoids importing
+    the module at all when the answer is already known — but it is no longer the
+    only place the rule lives: ``app.health.start_health_server`` honours a 0
+    from its argument or from the environment for every caller (ISSUE-005), so a
+    worker, a script or an embedder cannot bind the port behind this launcher.
+    """
     raw = os.getenv("VA_LSE_HEALTH_PORT", "").strip()
     if raw == "0":
         return

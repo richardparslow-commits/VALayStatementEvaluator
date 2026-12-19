@@ -75,8 +75,9 @@ when `VA_LSE_PROFILE_RUNS` is not set.
 Measured on a MacBook Pro M2 (2023), 16 GB RAM, against the QwenCloud Token
 Plan endpoint that was the default at the time (`qwen3.7-max` + `qwen3.7-flash`).
 Absolute times are endpoint-dependent, so read these as shape-of-the-run figures:
-the shipped default is now Perplexity's Router API, whose latency was not measured
-here, and no number below has been re-derived for it.
+the shipped default is now Perplexity's Agent API (`https://api.perplexity.ai/v1`,
+Responses schema), whose latency was not measured here, and no number below has
+been re-derived for it.
 
 ### Evaluate benchmarks
 

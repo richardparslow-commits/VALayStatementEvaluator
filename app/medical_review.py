@@ -248,6 +248,33 @@ class MedicalDigest:
     citation_check: dict[str, Any] = field(default_factory=dict)
     summary_selection: dict[str, Any] = field(default_factory=dict)
 
+    # Lazy memoization of the combined keyword token set (ISSUE-015): computed
+    # once per instance and reused by every ``keyword_overlap`` call, invalidated
+    # when ``facts`` is mutated (the fact count is the cheap freshness signal).
+    _keyword_token_cache: tuple[int, frozenset[str]] | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
+
+    def _keyword_tokens(self) -> frozenset[str]:
+        """Union of ``_tokens`` over every fact's description and quote.
+
+        Precomputed once per ``MedicalDigest`` and cached so repeated
+        ``keyword_overlap`` calls over the same digest do not re-tokenize the
+        full fact list. Each fact is tokenized on its own — never joined into one
+        giant string that would blow past the ``_tokens`` cache cap and churn
+        memory (ISSUE-015).
+        """
+        cached = self._keyword_token_cache
+        if cached is not None and cached[0] == len(self.facts):
+            return cached[1]
+        all_tokens: set[str] = set()
+        for fact in self.facts:
+            all_tokens.update(_tokens(fact.description))
+            all_tokens.update(_tokens(fact.quote))
+        result = frozenset(all_tokens)
+        self._keyword_token_cache = (len(self.facts), result)
+        return result
+
     @property
     def coverage_ratio(self) -> float:
         """Share of source pages whose text was actually extracted (1.0 = all)."""
@@ -267,10 +294,8 @@ class MedicalDigest:
         query_tokens = set(_tokens(query))
         if not query_tokens or not self.facts:
             return 0.0
-        fact_tokens = _tokens(
-            " ".join(f"{fact.description} {fact.quote}" for fact in self.facts)
-        )
-        return len(query_tokens & set(fact_tokens)) / len(query_tokens)
+        fact_tokens = self._keyword_tokens()
+        return len(query_tokens & fact_tokens) / len(query_tokens)
 
     def element_coverage(self) -> dict[str, int]:
         """Count facts per lay-statement element (see ``statement_element_for``)."""
@@ -1931,9 +1956,19 @@ def _tokens_cached(text: str) -> frozenset[str]:
     return _tokens_uncached(text)
 
 
+#: Character cap above which the input is too large to safely use as an LRU
+#: cache key (multi-MB strings would pin gigabytes in process memory). Small
+#: repeated phrases still hit the cache; large one-off texts bypass it.
+_MAX_CACHED_TOKEN_CHARS = 4_096
+
+
 def _tokens(text: str) -> frozenset[str]:
     from . import pilot
-    return _tokens_uncached(text) if pilot.enabled() else _tokens_cached(text)
+    if pilot.enabled():
+        return _tokens_uncached(text)
+    if len(text) > _MAX_CACHED_TOKEN_CHARS:
+        return _tokens_uncached(text)
+    return _tokens_cached(text)
 
 
 # Backwards-compat alias: some tooling/tests may import _TOKEN_CACHE.

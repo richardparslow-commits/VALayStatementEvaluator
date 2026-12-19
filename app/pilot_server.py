@@ -18,7 +18,7 @@ def initialize() -> None:
     from .private_uploads import install as install_private_uploads
     install_private_uploads()
     from importlib.metadata import version
-    if version("streamlit") != "1.63.0":
+    if version("streamlit") != "1.67.0":
         raise pilot.PilotBlocked("Upload admission requires the reviewed Streamlit release.")
     from urllib.parse import urlsplit
     approval = pilot.load_approval()
@@ -34,7 +34,7 @@ def initialize() -> None:
         from .text_exports import STORE, ExportUnavailable, policy_binding
         try:
             policy_binding(pilot.load_approval())
-            if version("streamlit") != "1.63.0":
+            if version("streamlit") != "1.67.0":
                 raise ExportUnavailable("Unsupported signed-cookie protocol.")
         except ExportUnavailable as exc:
             raise pilot.PilotBlocked("Text exports require separately accepted exact-release evidence.") from exc

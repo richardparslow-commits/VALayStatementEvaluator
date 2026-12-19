@@ -17,6 +17,7 @@ from tests.ingestion_fixtures import CONTENT_TYPES, RELATIONSHIPS, docx_parts, p
 from app import config, ingestion_policy as policy, parser_protocol as wire
 from app.documents import ExtractionError, InProcessExtractor, extract_document, extract_uploaded_documents
 from tests.test_extractors import _pdf_bytes
+import pypdf.generic
 
 
 class TextAndLabelSecurity(unittest.TestCase):
@@ -257,7 +258,7 @@ class PdfSecurity(unittest.TestCase):
         self.assertIn("No medication prescribed", extract_document("note.pdf", self.serialized(self.writer())).full_text)
 
     def test_javascript_attachment_and_encryption_are_refused(self):
-        for mutation in (lambda w: w.add_js('app.alert("synthetic");'),
+        for mutation in (lambda w: w.add_open_action(pypdf.actions.JavaScript('app.alert("synthetic");')),
                          lambda w: w.add_attachment("note.txt", b"Synthetic attachment."),
                          lambda w: w.encrypt("synthetic-password")):
             writer = self.writer(); mutation(writer)
@@ -301,6 +302,7 @@ class PdfSecurity(unittest.TestCase):
     def test_no_mode_setting_can_disable_the_policy(self):
         for mode in ("controlled-pilot", "synthetic", ""):
             with patch.dict(os.environ, {"VA_LSE_MODE": mode}):
-                writer = self.writer(); writer.add_js("synthetic")
+                writer = self.writer()
+                writer.add_open_action(pypdf.actions.JavaScript("synthetic"))
                 with self.assertRaises(ExtractionError):
                     extract_document("note.pdf", self.serialized(writer))
