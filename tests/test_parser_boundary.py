@@ -263,6 +263,41 @@ class LauncherTests(unittest.TestCase):
         finally:
             process.wait(timeout=5)
 
+    def test_removal_precedes_client_disconnect_on_deadline(self):
+        runner = DockerParser(IMAGE, 'reviewed', engine=ENGINE)
+        process = subprocess.Popen([os.sys.executable, '-c', 'import time; time.sleep(120)'],
+                                   stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0)
+        def remove(*args, **kwargs):
+            self.assertIsNone(process.poll())
+        try:
+            with patch('app.parser_service.subprocess.Popen', return_value=process), \
+                    patch('app.parser_service.subprocess.run', side_effect=remove) as removal, \
+                    patch('app.parser_service.DEADLINE', -10), patch.object(runner, 'ready'), \
+                    self.assertRaisesRegex(wire.ParserRefused, 'deadline'):
+                runner.run(request(), DATA)
+            self.assertEqual(removal.call_args.args[0][1:3], ['rm', '--force'])
+            self.assertIsNotNone(process.poll())
+        finally:
+            if process.poll() is None:
+                process.kill()
+                process.wait(timeout=5)
+
+    def test_removal_timeout_refuses_and_reaps_client(self):
+        runner = DockerParser(IMAGE, 'reviewed', engine=ENGINE)
+        process = subprocess.Popen([os.sys.executable, '-c', 'import time; time.sleep(120)'],
+                                   stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0)
+        try:
+            with patch('app.parser_service.subprocess.Popen', return_value=process), \
+                    patch('app.parser_service.subprocess.run', side_effect=subprocess.TimeoutExpired('docker', 10)), \
+                    patch('app.parser_service.DEADLINE', -10), patch.object(runner, 'ready'), \
+                    self.assertRaisesRegex(wire.ParserRefused, 'cleanup timed out'):
+                runner.run(request(), DATA)
+            self.assertIsNotNone(process.poll())
+        finally:
+            if process.poll() is None:
+                process.kill()
+                process.wait(timeout=5)
+
     def test_narrow_parser_dependency_hashes_match_application_lock(self):
         from pathlib import Path
         root = Path(__file__).resolve().parents[1]

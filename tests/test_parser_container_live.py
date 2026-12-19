@@ -181,6 +181,7 @@ class ParserContainerTests(unittest.TestCase):
     def test_packaged_parser_enforces_passive_formats_with_no_mode_environment(self):
         from tests.ingestion_fixtures import docx_parts, package
         from pypdf import PdfWriter
+        from pypdf.actions import JavaScript
 
         def parse(label, data):
             req = {**self.request, 'label': label, 'size': len(data), 'sha256': hashlib.sha256(data).hexdigest()}
@@ -194,7 +195,7 @@ class ParserContainerTests(unittest.TestCase):
                 self.assertFalse(skipped)
         output = io.BytesIO()
         writer = PdfWriter(); writer.add_blank_page(width=100, height=100)
-        writer.add_js('app.alert("synthetic");'); writer.write(output)
+        writer.add_open_action(JavaScript('app.alert("synthetic");')); writer.write(output)
         parts = docx_parts()
         parts['customXml/item1.xml'] = b'<!DOCTYPE x [<!ENTITY e "synthetic">]><x>&e;</x>'
         for label, data in (('renamed.txt', b'\x89PNG\r\n\x1a\nSynthetic binary'),
@@ -306,8 +307,11 @@ print(json.dumps({'count':len(children), 'bounded':len(children)<32}), flush=Tru
     def test_output_flood_and_timeout_remove_container(self):
         with self.assertRaises(wire.ParserRefused):
             self.probe("import sys; sys.stdin.buffer.read(); sys.stdout.buffer.write(b'x' * (34*1024**2)); sys.stdout.flush()")
-        with patch('app.parser_service.DEADLINE', -8), self.assertRaises(wire.ParserRefused):
+        with patch('app.parser_service.DEADLINE', -8), self.assertRaisesRegex(wire.ParserRefused, 'deadline exceeded'):
             self.probe("import sys,time; sys.stdin.buffer.read(); time.sleep(120)")
+        running = subprocess.run([self.runner.docker, 'ps', '-a', '--filter', 'name=va-parser-', '--format', '{{.Names}}'],
+                                 env=self.runner.env, capture_output=True, check=True, timeout=10)
+        self.assertEqual(running.stdout.strip(), b'')
         _documents(_unpack_reply(wire.decode(self.runner.run(self.request, self.data)), IMAGE), self.request, IMAGE)
 
     def test_private_launcher_image_and_channel_work_end_to_end(self):

@@ -129,20 +129,24 @@ class DockerParser:
             return encoded
         finally:
             try:
-                if process.poll() is None:
-                    process.kill()
-                process.wait(timeout=5)
-            finally:
                 try:
-                    for pipe in (process.stdin, process.stdout):
-                        if pipe is not None:
-                            pipe.close()
-                finally:
-                    # Removal must still run after kill, reap or pipe-close failure.
+                    # Request removal before disconnecting the attached client
+                    # to avoid racing the client's shutdown and auto-removal.
                     subprocess.run([self.docker, "rm", "--force", name], env=self.env,
                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                                    # Auto-remove may have already removed an exited container.
                                    timeout=10, check=False)
+                except subprocess.TimeoutExpired as exc:
+                    raise ParserRefused("Parser container cleanup timed out.") from exc
+            finally:
+                try:
+                    if process.poll() is None:
+                        process.kill()
+                    process.wait(timeout=5)
+                finally:
+                    for pipe in (process.stdin, process.stdout):
+                        if pipe is not None:
+                            pipe.close()
 
 
 def handle(connection: socket.socket, runner: DockerParser) -> None:
