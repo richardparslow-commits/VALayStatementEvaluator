@@ -1908,7 +1908,8 @@ class LLMClient:
                         "error_class": type(exc).__name__,
                     },
                 )
-        assert last_error is not None  # pragma: no cover - loop always returns/raises
+        if last_error is None:  # pragma: no cover - loop always returns/raises
+            raise AssertionError
         raise last_error
 
     # ------------------------------------------------------------------ core
