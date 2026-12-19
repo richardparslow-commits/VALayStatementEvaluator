@@ -544,7 +544,8 @@ def relative_label(label: str) -> PurePosixPath:
 
 def _run_zero_copy_mount(work_dir: Path, staged: Staged, settings: Settings) -> str:
     """Zero-copy shared-disk execution when ``VA_LSE_ARCHIL_MOUNT_DIR`` is mounted locally."""
-    assert settings.mount_dir is not None
+    if settings.mount_dir is None:
+        raise AssertionError
     if not settings.mount_dir.is_dir():
         raise SandboxError(
             f"VA_LSE_ARCHIL_MOUNT_DIR={str(settings.mount_dir)!r} is not a mounted directory"

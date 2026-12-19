@@ -109,7 +109,8 @@ class UploadRegistry:
                     del self._text[token]
             binding = self._binding(session, owner, approval)
             grant = binding.consent()
-            assert grant is not None
+            if grant is None:
+                raise AssertionError
             token = (session, key)
             previous = self._text.get(token)
             if previous and (previous[0]() is not grant or previous[2] != chars):

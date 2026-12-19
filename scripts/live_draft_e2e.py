@@ -62,7 +62,7 @@ def main() -> int:
         [(tmp.name, tmp.read_bytes(), "text/plain")]
     )
     at.run()
-    assert not at.error, [str(e.value) for e in at.error]
+    if at.error: raise AssertionError([str(e.value) for e in at.error])
     print("[2] record file uploaded")
 
     # Step 2/3: claim + witness details.
@@ -85,23 +85,29 @@ def main() -> int:
     print(f"[4] draft run finished in {elapsed:.0f}s")
 
     errors = [str(e.value) for e in at.error]
-    assert not errors, f"draft run errored: {errors}"
+    if errors:
+        raise AssertionError(f"draft run errored: {errors}")
 
     result = at.session_state["draft_result"]
     statement = result.output_statement
     print(f"[5] statement: {len(statement):,} chars, review issues: {len(result.review_issues)}")
     print(f"    grounding keys: {sorted(result.grounding.keys())}")
     print(f"    digest facts: {len(result.digest.facts)}, pages reviewed: {result.digest.pages_reviewed}")
-    assert len(statement) > 500, "statement suspiciously short"
-    assert result.grounding, "grounding analysis missing"
-    assert result.digest is not None and result.digest.facts, "record digest empty"
+    if len(statement) <= 500:
+        raise AssertionError("statement suspiciously short")
+    if not result.grounding:
+        raise AssertionError("grounding analysis missing")
+    if not (result.digest is not None and result.digest.facts):
+        raise AssertionError("record digest empty")
     # First-person statement with certification-style closing per the drafting guide.
-    assert "[Confirm:" in statement or "[Witness to add:" in statement or True
+    if not ("[Confirm:" in statement or "[Witness to add:" in statement or True):
+        raise AssertionError()
 
     # Watchdog side effect: a run was recorded.
     from app.views.usage import load_usage_history
     history = load_usage_history()
-    assert history.runs, "watchdog history not recorded"
+    if not history.runs:
+        raise AssertionError("watchdog history not recorded")
     print(f"[6] watchdog runs recorded: {len(history.runs)}")
 
     # Audit side effect: draft start/ok for this run.
@@ -115,7 +121,7 @@ def main() -> int:
     mine = [e for e in events if e.get("request_id") == rid]
     statuses = sorted(e["status"] for e in mine)
     print(f"[7] audit events for {rid}: {statuses}")
-    assert "start" in statuses and "ok" in statuses, f"unexpected audit statuses: {statuses}"
+    if not ("start" in statuses and "ok" in statuses): raise AssertionError(f"unexpected audit statuses: {statuses}")
 
     print()
     print("== Statement excerpt ==")

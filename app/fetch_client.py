@@ -368,7 +368,8 @@ class FetchClient:
 
     def _http_get(self, url: str) -> tuple[bytes, dict[str, str], str]:
         parsed = urlparse(self._validated_url(url))
-        assert parsed.hostname is not None
+        if parsed.hostname is None:
+            raise AssertionError
         connection_cls = HTTPSConnection if parsed.scheme == "https" else HTTPConnection
         connection = connection_cls(
             parsed.hostname,

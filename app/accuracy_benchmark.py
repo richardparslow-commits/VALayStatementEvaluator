@@ -99,14 +99,15 @@ def document_specs(inputs: dict[str, Any]) -> list[dict[str, Any]]:
     """Pure serialized document descriptors, with unreadable metadata, not blank pages."""
     records = inputs.get("records")
     require(isinstance(records, list) and bool(records), "Synthetic records must be a nonempty list.")
-    assert isinstance(records, list)
+    if not isinstance(records, list): raise AssertionError
     documents: dict[str, dict[str, Any]] = {}
     for unit in records:
         require(isinstance(unit, dict) and text(unit.get("label")) and isinstance(unit.get("text"), str),
                 "Synthetic record unit must be an object with an address and text.")
         match = re.fullmatch(r"(.+) ([pb])\.([1-9]\d*)", unit["label"])
         require(match is not None, "Synthetic source label must name one page or block.")
-        assert match is not None
+        if match is None:
+            raise AssertionError()
         filename, letter, number = match.group(1), match.group(2), int(match.group(3))
         kind = "page" if letter == "p" else "block"
         unreadable = unit.get("unreadable", False)
@@ -136,7 +137,8 @@ def validate_corpus(corpus: dict[str, Any]) -> None:
             "Only the synthetic corpus schema is supported.")
     cases = corpus.get("cases")
     require(isinstance(cases, list) and bool(cases), "Corpus has no cases.")
-    assert isinstance(cases, list)
+    if not isinstance(cases, list):
+        raise AssertionError
     ids: set[str] = set()
     tags: set[str] = set()
     dimensions: set[str] = set()
@@ -386,7 +388,8 @@ def assess(plan: dict[str, Any], agreement: dict[str, Any], results: dict[str, A
             require(isinstance(request, dict), "Provider request must be an object.")
             profile = profiles.get(request.get("profile_id"))
             require(profile is not None, "Untested request profile.")
-            assert profile is not None
+            if profile is None:
+                raise AssertionError
             require(request.get("returned_model") == profile["model"]
                     and request.get("version_reference") == profile["version_reference"]
                     and request.get("parameters") == profile["parameters"]
