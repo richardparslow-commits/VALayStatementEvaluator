@@ -272,6 +272,27 @@ class LauncherTests(unittest.TestCase):
         self.assertEqual([line.split('==')[0] for line in lines if '==' in line], ['pypdf', 'python-dotenv'])
         self.assertTrue(all(line in full for line in lines))
 
+    def test_parser_image_contains_imports_needed_for_extraction(self):
+        import shlex
+        import shutil
+        import sys
+        import tempfile
+        from pathlib import Path
+
+        root = Path(__file__).resolve().parents[1]
+        dockerfile = (root / 'deploy/parser.Dockerfile').read_text()
+        copy = next(line for line in dockerfile.splitlines() if line.startswith('COPY app/'))
+        with tempfile.TemporaryDirectory() as directory:
+            app = Path(directory) / 'app'
+            app.mkdir()
+            for source in shlex.split(copy)[1:-1]:
+                shutil.copy(root / source, app)
+            code = ("import sys; sys.path.insert(0, sys.argv[1]); "
+                    "from app.documents import InProcessExtractor; "
+                    "docs, skipped = InProcessExtractor().extract('record.txt', b'Synthetic text'); "
+                    "assert not skipped and docs[0].full_text == 'Synthetic text'")
+            subprocess.run([sys.executable, '-I', '-c', code, directory], check=True, cwd=directory)
+
     def test_pilot_mounts_keep_credentials_and_daemon_in_different_services(self):
         from pathlib import Path
         import yaml
