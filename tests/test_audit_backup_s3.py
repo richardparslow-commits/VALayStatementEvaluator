@@ -137,10 +137,9 @@ class FakeS3Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(payload)
 
-    @staticmethod
-    def _modified(sequence: int) -> str:
+    def _modified(self, sequence: int) -> str:
         """An ISO timestamp that advances one second per stored object."""
-        base = datetime(2026, 9, 16, tzinfo=timezone.utc)
+        base = self.server.clock_base  # type: ignore[attr-defined]
         return (base + timedelta(seconds=sequence)).strftime("%Y-%m-%dT%H:%M:%S.000Z")
 
     def _error(self, code: int, s3_code: str) -> None:
@@ -181,6 +180,7 @@ class TestS3DestinationLive(unittest.TestCase):
         self.server.store.clear()  # type: ignore[attr-defined]
         self.server.mtimes.clear()  # type: ignore[attr-defined]
         self.server.clock = 0  # type: ignore[attr-defined]
+        self.server.clock_base = datetime.now(timezone.utc)  # type: ignore[attr-defined]
         self._tmp = tempfile.TemporaryDirectory()
         self.logs = Path(self._tmp.name) / "logs"
         self.logs.mkdir()
@@ -330,9 +330,11 @@ class TestS3DestinationLive(unittest.TestCase):
         keys = list(self.server.store.keys())  # type: ignore[attr-defined]
         self.assertEqual(len(keys), 1)
         self.assertIn("rotated-audit.log.1-", keys[0])
-        # 90-day default window: a fresh object must survive a prune.
-        self.assertEqual(audit_backup.prune_cloud_retention(dest), 0)
+        self.assertEqual(audit_backup.prune_cloud_retention(dest, retention_days=90), 0)
         self.assertEqual(len(self.server.store), 1)  # type: ignore[attr-defined]
+        self.server.mtimes[keys[0]] -= 91 * 86400  # type: ignore[attr-defined]
+        self.assertEqual(audit_backup.prune_cloud_retention(dest, retention_days=90), 1)
+        self.assertEqual(len(self.server.store), 0)  # type: ignore[attr-defined]
 
     def test_upload_failure_surfaces_instead_of_losing_the_watermark(self) -> None:
         self.append(0)
