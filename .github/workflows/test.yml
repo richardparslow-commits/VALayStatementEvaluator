@@ -625,13 +625,9 @@ jobs:
     if: ${{ needs.sandbox-credentials.outputs.present == 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 45
-    env:
-      VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
-      VERCEL_TEAM_ID: ${{ secrets.VERCEL_TEAM_ID }}
-      VERCEL_SANDBOX_PROJECT: ${{ secrets.VERCEL_SANDBOX_PROJECT }}
-      VERCEL_SANDBOX_SCOPE: ${{ secrets.VERCEL_SANDBOX_SCOPE || '' }}
-      VA_LSE_SANDBOX_PROJECT: ${{ secrets.VERCEL_SANDBOX_PROJECT }}
-      VA_LSE_SANDBOX_SCOPE: ${{ secrets.VERCEL_SANDBOX_SCOPE || '' }}
+    # No Vercel secret is exposed at job scope: the npm install below runs package
+    # lifecycle scripts, which would inherit it. Each step that needs a secret
+    # receives it through its own `env:` block.
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -658,6 +654,9 @@ jobs:
       # that owns the project (Vercel's own `vercel vcr login docker` mints a 12-hour
       # OIDC credential instead; this is the non-interactive token path).
       - name: Authenticate the container tool with Vercel Container Registry
+        env:
+          VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
+          VERCEL_TEAM_ID: ${{ secrets.VERCEL_TEAM_ID }}
         run: |
           printf '%s' "$VERCEL_TOKEN" | docker login vcr.vercel.com \
             --username "$VERCEL_TEAM_ID" --password-stdin
@@ -667,6 +666,11 @@ jobs:
       # (`va-lse-sandbox:latest`), and Vercel adds the registry, team and project
       # segments itself — which is also exactly what `sandbox create --image` takes.
       - name: Build and push the sandbox image to Vercel Container Registry
+        env:
+          VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
+          VERCEL_TEAM_ID: ${{ secrets.VERCEL_TEAM_ID }}
+          VERCEL_SANDBOX_PROJECT: ${{ secrets.VERCEL_SANDBOX_PROJECT }}
+          VERCEL_SANDBOX_SCOPE: ${{ secrets.VERCEL_SANDBOX_SCOPE || '' }}
         run: |
           scope=()
           if [ -n "$VERCEL_SANDBOX_SCOPE" ]; then scope=(--scope "$VERCEL_SANDBOX_SCOPE"); fi
@@ -679,4 +683,6 @@ jobs:
           VA_LSE_TEST_VERCEL_SANDBOX_TOKEN: ${{ secrets.VERCEL_TOKEN }}
           VA_LSE_TEST_VERCEL_SANDBOX_PROJECT: ${{ secrets.VERCEL_SANDBOX_PROJECT }}
           VA_LSE_TEST_VERCEL_SANDBOX_SCOPE: ${{ secrets.VERCEL_SANDBOX_SCOPE || '' }}
+          VA_LSE_SANDBOX_PROJECT: ${{ secrets.VERCEL_SANDBOX_PROJECT }}
+          VA_LSE_SANDBOX_SCOPE: ${{ secrets.VERCEL_SANDBOX_SCOPE || '' }}
         run: python -m unittest tests.test_vercel_sandbox_live -v
