@@ -20,7 +20,6 @@ from pypdf import PdfReader
 
 from . import config
 from . import ingestion_policy as policy
-from . import pilot
 
 
 class UploadedFile(Protocol):
@@ -915,6 +914,7 @@ def records_from_local_path(path: str) -> tuple[list[ExtractedDocument], list[st
     files, or none of the files could be extracted. Raises PilotBlocked in the
     controlled-pilot mode, before the path is opened or even resolved.
     """
+    from . import pilot
     if pilot.enabled():
         raise pilot.PilotBlocked(LOCAL_PATH_PILOT_REFUSAL)
 
