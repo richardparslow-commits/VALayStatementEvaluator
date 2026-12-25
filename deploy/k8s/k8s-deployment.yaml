@@ -110,6 +110,9 @@ spec:
             allowPrivilegeEscalation: false
             runAsNonRoot: true
             runAsUser: 65534       # nobody
+            capabilities:
+              drop:
+                - NET_RAW
       securityContext:
         fsGroup: 65534                 # so the RWX volume is writable by nobody
       volumes:
