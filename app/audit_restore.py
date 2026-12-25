@@ -695,6 +695,8 @@ def restore_backup(
         return RestoreReport(target=str(target), error=report.list_error, verify=report)
 
     root = Path(target).expanduser()
+    if ".." in str(root):
+        return RestoreReport(target=str(target), error="Invalid file path")
     try:
         root.mkdir(parents=True, exist_ok=True)
     except OSError as exc:
