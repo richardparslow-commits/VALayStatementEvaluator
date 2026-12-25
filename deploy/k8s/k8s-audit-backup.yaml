@@ -106,6 +106,9 @@ spec:
               securityContext:
                 readOnlyRootFilesystem: true
                 allowPrivilegeEscalation: false
+                capabilities:
+                  drop:
+                    - NET_RAW
               volumeMounts:
                 - name: app-logs
                   mountPath: /app/logs
