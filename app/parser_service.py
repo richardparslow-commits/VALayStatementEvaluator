@@ -90,7 +90,8 @@ class DockerParser:
         payload = frame(encode(request)) + data
         deadline = time.monotonic() + DEADLINE + 10
         try:
-            assert process.stdin is not None and process.stdout is not None
+            if process.stdin is None or process.stdout is None:
+                raise AssertionError
             with selectors.DefaultSelector() as selector:
                 os.set_blocking(process.stdin.fileno(), False)
                 os.set_blocking(process.stdout.fileno(), False)

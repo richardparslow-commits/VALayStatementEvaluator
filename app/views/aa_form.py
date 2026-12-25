@@ -70,9 +70,10 @@ _STEPS: tuple[tuple[str, tuple[str, ...]], ...] = (
 )
 
 _BY_SLUG = {q.slug: q for q in INTAKE_QUESTIONS}
-assert tuple(slug for _, slugs in _STEPS for slug in slugs) == tuple(
+if not tuple(slug for _, slugs in _STEPS for slug in slugs) == tuple(
     q.slug for q in INTAKE_QUESTIONS
-), "wizard steps must partition the intake questions in order"
+):
+    raise AssertionError("wizard steps must partition the intake questions in order")
 
 _INTRO = (
     "These 16 questions are the Aid & Attendance evidence matrix — the "

@@ -696,9 +696,9 @@ def research(
         )
         return answer
 
-    assert last_error is not None  # pragma: no cover - loop always returns or raises
+    if last_error is None:  # pragma: no cover - loop always returns or raises
+        raise AssertionError
     raise last_error
-
 
 def _answer_from_response(
     response: Any, *, preset: str, started: float, structured: bool = False
